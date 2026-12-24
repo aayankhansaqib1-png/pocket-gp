@@ -1,0 +1,975 @@
+import * as THREE from 'three';
+import {
+  CAMERA_MODE_LABELS,
+  TOTAL_LAPS,
+  type CameraMode,
+  type GamePhase,
+  type HudSnapshot,
+  type PlayerMeta,
+  type RaceResult,
+  type TelemetryPacket,
+  type TuningConfig,
+} from '../types';
+import { TRACK_SCALE, type LoadedGameAssets, type TrackMarker } from './assets';
+import { KartRig } from './kartRig';
+import { KartPhysics } from './physics';
+import { computeDerivedStats, DEFAULT_TUNING } from './tuning';
+import { InputManager } from './input';
+import { SoundEngine } from './audio';
+import { ParticlePool } from './particles';
+import type { FinishPayload } from '../net/multiplayer';
+
+interface RemoteRacer {
+  id: string;
+  name: string;
+  color: string;
+  rig: KartRig;
+  targetPos: THREE.Vector3;
+  targetQuat: THREE.Quaternion;
+  speed: number;
+  steer: number;
+  slip: number;
+  lap: number;
+  cp: number;
+  prog: number;
+  finished: boolean;
+  finishMs: number;
+  bestLapMs: number;
+  lastSeenAt: number;
+}
+
+export interface RaceEngineCallbacks {
+  onHudUpdate: (hud: HudSnapshot) => void;
+  onLocalFinish: (result: { totalTimeMs: number; bestLapMs: number; results: RaceResult[] }) => void;
+  onSendTelemetry: (packet: TelemetryPacket) => void;
+}
+
+const POINTS_TABLE = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
+const BASE_RACE_FOV = 60;
+const MAX_RACE_FOV = 72;
+const CAMERA_ORDER: CameraMode[] = ['chase', 'close', 'fpp', 'tcam'];
+
+export class RaceEngine {
+  private readonly container: HTMLElement;
+  private readonly assets: LoadedGameAssets;
+  private readonly callbacks: RaceEngineCallbacks;
+
+  public readonly input = new InputManager();
+  public readonly sound = new SoundEngine();
+
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly sunLight: THREE.DirectionalLight;
+
+  private readonly localRig: KartRig;
+  private readonly physics = new KartPhysics();
+  private readonly particles = new ParticlePool();
+
+  private readonly remotes = new Map<string, RemoteRacer>();
+  private readonly remoteFinishTimes = new Map<string, FinishPayload>();
+
+  private phase: GamePhase = 'lobby';
+  private localId = 'local';
+  private localName = 'Driver';
+  private localColor = '#0e5fd8';
+  private localTuning: TuningConfig = { ...DEFAULT_TUNING };
+  private derivedStats = computeDerivedStats(DEFAULT_TUNING);
+
+  // Garage / Lobby orbit state
+  private orbitYaw = 0.65;
+  private orbitPitch = 0.28;
+  private orbitDist = 3.8;
+  private isDraggingOrbit = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+
+  // Race state
+  private currentLap = 1;
+  private nextCpIndex = 0; // 0..5 correspond to cp_1..cp_6; 6 means ready to cross start_finish
+  private lastRespawnMarker: TrackMarker;
+  private raceStartTimeMs = 0;
+  private lapStartTimeMs = 0;
+  private bestLapMs: number | null = null;
+  private localFinished = false;
+  private localFinishTotalMs = 0;
+  private checkpointFlash: string | null = null;
+  private checkpointFlashTimer = 0;
+  private lastSpeedNorm = 0;
+
+  // Countdown state
+  private countdownTimer = 0;
+  private lastCountdownStep = -1;
+  private countdownValue: number | 'GO' | null = null;
+  private goBannerTimer = 0;
+
+  // Dynamic chase / multi-camera state (Chase, Close Action, FPP Helmet, T-Cam)
+  private cameraMode: CameraMode = 'chase';
+  private cameraToast: string | null = null;
+  private cameraToastTimer = 0;
+  private fppLookYaw = 0;
+  private fppHorizonRoll = 0;
+
+  private readonly camPos = new THREE.Vector3();
+  private readonly camLook = new THREE.Vector3();
+  private camSwing = 0;
+  private readonly tmpVec = new THREE.Vector3();
+  private readonly tmpVec2 = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
+  private readonly tmpUp = new THREE.Vector3();
+  private readonly tmpDesiredLook = new THREE.Vector3();
+  private readonly tmpLocalMount = new THREE.Vector3();
+  private readonly tmpQuatCam = new THREE.Quaternion();
+  private readonly tmpQuatLook = new THREE.Quaternion();
+  private readonly tmpEulerCam = new THREE.Euler();
+
+  private animFrameId = 0;
+  private lastFrameTime = performance.now();
+  private lastHudEmit = 0;
+  private emitDustAccum = 0;
+
+  // Garage showcase pose on sunlit scaled Main Straight pit apron in front of Pit Building & Gantry
+  private readonly garageShowcasePos = new THREE.Vector3(0, 0.02, 16 * TRACK_SCALE.z);
+
+  constructor(container: HTMLElement, assets: LoadedGameAssets, callbacks: RaceEngineCallbacks) {
+    this.container = container;
+    this.assets = assets;
+    this.callbacks = callbacks;
+    this.lastRespawnMarker = assets.startFinish;
+
+    // 1. Mobile-optimized WebGLRenderer (capped pixel ratio <= 1.5, NO heavy post-processing)
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      alpha: false,
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    container.appendChild(this.renderer.domElement);
+
+    // 2. Scene with crisp bright daylight motorsport atmosphere (fog extended for 1.75x valley!)
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#cfe4fa');
+    this.scene.fog = new THREE.Fog('#cfe4fa', 420, 1550);
+
+    this.camera = new THREE.PerspectiveCamera(
+      BASE_RACE_FOV,
+      (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight),
+      0.08,
+      2000
+    );
+
+    // 3. Crisp daylight lighting (HemisphereLight + one optimized DirectionalLight)
+    const hemi = new THREE.HemisphereLight('#f0f7ff', '#6b8e58', 1.15);
+    this.scene.add(hemi);
+
+    this.sunLight = new THREE.DirectionalLight('#fff8eb', 2.0);
+    this.sunLight.position.set(60, 95, 45);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.width = 1024;
+    this.sunLight.shadow.mapSize.height = 1024;
+    this.sunLight.shadow.camera.near = 10;
+    this.sunLight.shadow.camera.far = 220;
+    const d = 38;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.bias = -0.0005;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    // 4. Add Visual Track + Particles + Local Player Kart
+    this.scene.add(assets.trackVisual);
+    this.scene.add(this.particles.mesh);
+
+    this.localRig = new KartRig(assets.kartTemplate, this.localColor, false);
+    this.localRig.applyTuningVisuals(this.derivedStats);
+    this.scene.add(this.localRig.root);
+
+    this.placeKartInShowcase();
+    this.bindEvents();
+    this.loop();
+  }
+
+  private bindEvents(): void {
+    window.addEventListener('resize', this.onResize);
+    const dom = this.renderer.domElement;
+    dom.addEventListener('pointerdown', this.onPointerDown);
+    window.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointerup', this.onPointerUp);
+  }
+
+  private onResize = (): void => {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setSize(w, h);
+  };
+
+  private onPointerDown = (e: PointerEvent): void => {
+    this.sound.unlock();
+    if (this.phase === 'garage' || this.phase === 'lobby' || this.phase === 'podium') {
+      this.isDraggingOrbit = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+    }
+  };
+
+  private onPointerMove = (e: PointerEvent): void => {
+    if (!this.isDraggingOrbit) return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.orbitYaw -= dx * 0.0075;
+    this.orbitPitch = THREE.MathUtils.clamp(this.orbitPitch + dy * 0.005, 0.10, 0.78);
+  };
+
+  private onPointerUp = (): void => {
+    this.isDraggingOrbit = false;
+  };
+
+  public setLocalIdentity(id: string, name: string, color: string): void {
+    this.localId = id;
+    this.localName = name;
+    this.localColor = color;
+    this.localRig.setColor(color);
+  }
+
+  public setTuning(tuning: TuningConfig): void {
+    this.localTuning = { ...tuning };
+    this.derivedStats = computeDerivedStats(this.localTuning);
+    this.localRig.applyTuningVisuals(this.derivedStats);
+  }
+
+  public setPhase(next: GamePhase, spawnIndex = 0): void {
+    this.phase = next;
+
+    if (next === 'lobby' || next === 'garage') {
+      this.sound.updateDriving(false, 0, 0, 0, 0, 0, false);
+      this.localRig.setDriverHeadVisible(true);
+      this.placeKartInShowcase();
+      this.orbitDist = next === 'garage' ? 3.55 : 3.75;
+      this.orbitPitch = next === 'garage' ? 0.24 : 0.26;
+    } else if (next === 'countdown') {
+      this.beginRaceCountdown(spawnIndex);
+    } else if (next === 'podium') {
+      this.sound.updateDriving(false, 0, 0, 0, 0, 0, false);
+      this.localRig.setDriverHeadVisible(true);
+      this.orbitDist = 4.1;
+      this.orbitPitch = 0.26;
+    }
+  }
+
+  public cycleCameraMode(): CameraMode {
+    const idx = CAMERA_ORDER.indexOf(this.cameraMode);
+    this.cameraMode = CAMERA_ORDER[(idx + 1) % CAMERA_ORDER.length];
+    this.applyCameraModeVisibility();
+    this.cameraToast = CAMERA_MODE_LABELS[this.cameraMode];
+    this.cameraToastTimer = 1.65;
+    return this.cameraMode;
+  }
+
+  private applyCameraModeVisibility(): void {
+    const inRaceView = this.phase === 'countdown' || this.phase === 'racing';
+    // CRITICAL: Hide local driver_head ONLY while actively in FPP Helmet Cam so it never clips!
+    this.localRig.setDriverHeadVisible(!(inRaceView && this.cameraMode === 'fpp'));
+  }
+
+  private placeKartInShowcase(): void {
+    this.localRig.root.position.copy(this.garageShowcasePos);
+    this.localRig.root.quaternion.identity();
+    this.localRig.applyTuningVisuals(this.derivedStats);
+    this.localRig.updateKinematics(0, 0.14, 0.016);
+    this.camPos.set(3.2, 1.35, this.garageShowcasePos.z + 3.2);
+    this.camLook.set(0, 0.55, this.garageShowcasePos.z);
+  }
+
+  private beginRaceCountdown(spawnIndex: number): void {
+    const spawns = this.assets.spawns;
+    const slot = spawns[spawnIndex % Math.max(1, spawns.length)] ?? this.assets.startFinish;
+    this.physics.placeAtMarker(slot);
+    this.lastRespawnMarker = slot;
+    this.lastSpeedNorm = 0;
+    this.camSwing = 0;
+
+    this.localRig.root.position.copy(this.physics.position);
+    this.localRig.root.quaternion.copy(this.physics.quaternion);
+    this.localRig.applyTuningVisuals(this.derivedStats);
+    this.localRig.updateKinematics(0, 0, 0.1);
+
+    this.currentLap = 1;
+    this.nextCpIndex = 0;
+    this.bestLapMs = null;
+    this.localFinished = false;
+    this.localFinishTotalMs = 0;
+    this.remoteFinishTimes.clear();
+    this.checkpointFlash = null;
+    this.checkpointFlashTimer = 0;
+
+    // 3-2-1-GO sequence
+    this.countdownTimer = 3.2;
+    this.lastCountdownStep = 4;
+    this.countdownValue = 3;
+    this.goBannerTimer = 0;
+
+    // Snap chase camera cleanly behind kart on starting grid and sync helmet visibility
+    this.applyCameraModeVisibility();
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.physics.quaternion);
+    this.camPos.copy(this.physics.position).addScaledVector(fwd, -5.6);
+    this.camPos.y += 2.45;
+    this.camLook.copy(this.physics.position).addScaledVector(fwd, 5.5);
+    this.camLook.y += 0.72;
+    this.camera.fov = BASE_RACE_FOV;
+    this.camera.updateProjectionMatrix();
+  }
+
+  public syncLobbyPlayers(players: PlayerMeta[]): void {
+    const activeIds = new Set(players.map((p) => p.id));
+    for (const [id, remote] of this.remotes) {
+      if (!activeIds.has(id)) {
+        this.scene.remove(remote.rig.root);
+        remote.rig.dispose();
+        this.remotes.delete(id);
+      }
+    }
+
+    for (const p of players) {
+      if (p.id === this.localId) continue;
+      let rem = this.remotes.get(p.id);
+      if (!rem) {
+        const rig = new KartRig(this.assets.kartTemplate, p.color, true);
+        rig.setNameplate(p.name, p.color);
+        const slot = this.assets.spawns[p.spawnIndex % Math.max(1, this.assets.spawns.length)] ?? this.assets.startFinish;
+        rig.root.position.copy(slot.position);
+        rig.root.quaternion.copy(slot.quaternion);
+        this.scene.add(rig.root);
+
+        rem = {
+          id: p.id,
+          name: p.name,
+          color: p.color,
+          rig,
+          targetPos: slot.position.clone(),
+          targetQuat: slot.quaternion.clone(),
+          speed: 0,
+          steer: 0,
+          slip: 0,
+          lap: 1,
+          cp: 0,
+          prog: 0,
+          finished: false,
+          finishMs: 0,
+          bestLapMs: 0,
+          lastSeenAt: performance.now(),
+        };
+        this.remotes.set(p.id, rem);
+      } else {
+        rem.name = p.name;
+        rem.color = p.color;
+        rem.rig.setColor(p.color);
+        rem.rig.setNameplate(p.name, p.color);
+      }
+      rem.rig.root.visible = this.phase === 'countdown' || this.phase === 'racing' || this.phase === 'podium';
+    }
+  }
+
+  public ingestRemoteTelemetry(pkt: TelemetryPacket): void {
+    if (pkt.id === this.localId) return;
+    let rem = this.remotes.get(pkt.id);
+    if (!rem) {
+      const rig = new KartRig(this.assets.kartTemplate, pkt.color, true);
+      rig.setNameplate(pkt.name, pkt.color);
+      rig.root.position.set(pkt.p[0], pkt.p[1], pkt.p[2]);
+      rig.root.quaternion.set(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]);
+      this.scene.add(rig.root);
+      rem = {
+        id: pkt.id,
+        name: pkt.name,
+        color: pkt.color,
+        rig,
+        targetPos: new THREE.Vector3(pkt.p[0], pkt.p[1], pkt.p[2]),
+        targetQuat: new THREE.Quaternion(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]),
+        speed: pkt.v,
+        steer: pkt.st,
+        slip: pkt.sl,
+        lap: pkt.lap,
+        cp: pkt.cp,
+        prog: pkt.prog,
+        finished: pkt.fin,
+        finishMs: pkt.finMs,
+        bestLapMs: pkt.bestMs,
+        lastSeenAt: performance.now(),
+      };
+      this.remotes.set(pkt.id, rem);
+    } else {
+      rem.targetPos.set(pkt.p[0], pkt.p[1], pkt.p[2]);
+      rem.targetQuat.set(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]);
+      rem.speed = pkt.v;
+      rem.steer = pkt.st;
+      rem.slip = pkt.sl;
+      rem.lap = pkt.lap;
+      rem.cp = pkt.cp;
+      rem.prog = pkt.prog;
+      rem.finished = pkt.fin;
+      rem.finishMs = pkt.finMs;
+      rem.bestLapMs = pkt.bestMs;
+      rem.lastSeenAt = performance.now();
+    }
+
+    rem.rig.root.visible = this.phase === 'countdown' || this.phase === 'racing' || this.phase === 'podium';
+    const remStats = computeDerivedStats({
+      rideHeight: pkt.rh,
+      rearWing: pkt.rw,
+      finalDrive: 50,
+      tirePressure: 50,
+    });
+    rem.rig.applyTuningVisuals(remStats);
+  }
+
+  public recordRemoteFinish(payload: FinishPayload): void {
+    this.remoteFinishTimes.set(payload.id, payload);
+    const rem = this.remotes.get(payload.id);
+    if (rem) {
+      rem.finished = true;
+      rem.finishMs = payload.totalTimeMs;
+      rem.bestLapMs = payload.bestLapMs;
+    }
+  }
+
+  public getLiveResults(): RaceResult[] {
+    const entries: RaceResult[] = [];
+    const localProg = this.computeProgressScore(this.currentLap, this.nextCpIndex, this.physics.position);
+
+    entries.push({
+      playerId: this.localId,
+      name: this.localName,
+      color: this.localColor,
+      position: 1,
+      totalTimeMs: this.localFinished
+        ? this.localFinishTotalMs
+        : Math.max(0, performance.now() - this.raceStartTimeMs),
+      bestLapMs: this.bestLapMs ?? 0,
+      finished: this.localFinished,
+      points: 0,
+      gotFastestLap: false,
+      isLocal: true,
+    });
+
+    const progMap = new Map<string, number>();
+    progMap.set(this.localId, localProg);
+
+    for (const rem of this.remotes.values()) {
+      const finData = this.remoteFinishTimes.get(rem.id);
+      const finished = rem.finished || Boolean(finData);
+      const totalMs = finData?.totalTimeMs ?? rem.finishMs;
+      const bestMs = finData?.bestLapMs ?? rem.bestLapMs;
+      progMap.set(rem.id, rem.prog);
+      entries.push({
+        playerId: rem.id,
+        name: rem.name,
+        color: rem.color,
+        position: 1,
+        totalTimeMs: totalMs,
+        bestLapMs: bestMs,
+        finished,
+        points: 0,
+        gotFastestLap: false,
+        isLocal: false,
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (a.finished && b.finished) return a.totalTimeMs - b.totalTimeMs;
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return (progMap.get(b.playerId) ?? 0) - (progMap.get(a.playerId) ?? 0);
+    });
+
+    let fastestLapId: string | null = null;
+    let fastestLapVal = Infinity;
+    for (const e of entries) {
+      if (e.bestLapMs > 10000 && e.bestLapMs < fastestLapVal) {
+        fastestLapVal = e.bestLapMs;
+        fastestLapId = e.playerId;
+      }
+    }
+
+    entries.forEach((e, idx) => {
+      e.position = idx + 1;
+      const basePts = POINTS_TABLE[idx] ?? 0;
+      const gotFL = e.playerId === fastestLapId;
+      e.gotFastestLap = gotFL;
+      e.points = basePts + (gotFL ? 5 : 0);
+    });
+
+    return entries;
+  }
+
+  private computeProgressScore(lap: number, nextCpIdx: number, pos: THREE.Vector3): number {
+    const cps = this.assets.checkpoints;
+    const totalGates = cps.length + 1;
+    const targetMarker = nextCpIdx < cps.length ? cps[nextCpIdx] : this.assets.startFinish;
+    const distToNext = pos.distanceTo(targetMarker.position);
+    return (lap - 1) * totalGates * 1000 + nextCpIdx * 1000 + Math.max(0, 500 - distToNext);
+  }
+
+  private checkOrderedCheckpoints(nowMs: number): void {
+    if (this.localFinished) return;
+    const cps = this.assets.checkpoints;
+    const pos = this.physics.position;
+
+    // Widen checkpoint & finish trigger radii proportionally to TRACK_SCALE so players never miss a gate!
+    const cpRadius = 15.5 * TRACK_SCALE.x;
+    const sfRadius = 14.5 * TRACK_SCALE.x;
+    const sfPlaneZ = 3.5 * TRACK_SCALE.z;
+
+    if (this.nextCpIndex < cps.length) {
+      const target = cps[this.nextCpIndex];
+      const dx = pos.x - target.position.x;
+      const dz = pos.z - target.position.z;
+      if (dx * dx + dz * dz < cpRadius * cpRadius) {
+        this.lastRespawnMarker = target;
+        this.nextCpIndex++;
+        this.sound.playCheckpointChime(false);
+        this.checkpointFlash = `SECTOR ${this.nextCpIndex}/${cps.length}`;
+        this.checkpointFlashTimer = 1.1;
+      }
+    } else {
+      const sf = this.assets.startFinish;
+      const dx = pos.x - sf.position.x;
+      const dz = pos.z - sf.position.z;
+      if (dx * dx + dz * dz < sfRadius * sfRadius && dz <= sfPlaneZ) {
+        const lapMs = nowMs - this.lapStartTimeMs;
+        if (this.bestLapMs === null || lapMs < this.bestLapMs) {
+          this.bestLapMs = lapMs;
+        }
+        this.lastRespawnMarker = sf;
+        this.nextCpIndex = 0;
+
+        if (this.currentLap >= TOTAL_LAPS) {
+          this.localFinished = true;
+          this.localFinishTotalMs = nowMs - this.raceStartTimeMs;
+          this.phase = 'podium';
+          this.sound.updateDriving(false, 0, 0, 0, 0, 0, false);
+          this.sound.playFinishFanfare();
+          const results = this.getLiveResults();
+          this.callbacks.onLocalFinish({
+            totalTimeMs: this.localFinishTotalMs,
+            bestLapMs: this.bestLapMs ?? this.localFinishTotalMs / TOTAL_LAPS,
+            results,
+          });
+        } else {
+          this.currentLap++;
+          this.lapStartTimeMs = nowMs;
+          this.sound.playCheckpointChime(true);
+          this.checkpointFlash = this.currentLap === TOTAL_LAPS ? 'FINAL LAP!' : `LAP ${this.currentLap}/${TOTAL_LAPS}`;
+          this.checkpointFlashTimer = 1.8;
+        }
+      }
+    }
+  }
+
+  public triggerInstantRespawn(): void {
+    if (this.phase !== 'racing') return;
+    this.physics.placeAtMarker(this.lastRespawnMarker);
+    this.camSwing = 0;
+    this.sound.playRespawnSfx();
+    this.checkpointFlash = 'RESPAWNED';
+    this.checkpointFlashTimer = 0.9;
+  }
+
+  private loop = (): void => {
+    this.animFrameId = requestAnimationFrame(this.loop);
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameTime) / 1000));
+    this.lastFrameTime = now;
+
+    if (this.checkpointFlashTimer > 0) {
+      this.checkpointFlashTimer -= dt;
+      if (this.checkpointFlashTimer <= 0) this.checkpointFlash = null;
+    }
+    if (this.cameraToastTimer > 0) {
+      this.cameraToastTimer -= dt;
+      if (this.cameraToastTimer <= 0) this.cameraToast = null;
+    }
+
+    if (this.phase === 'lobby' || this.phase === 'garage' || this.phase === 'podium') {
+      this.updateShowcaseOrPodium(dt);
+    } else if (this.phase === 'countdown' || this.phase === 'racing') {
+      this.updateRacing(dt, now);
+    }
+
+    this.updateRemoteKarts(dt);
+    this.particles.update(dt);
+
+    const focus = this.localRig.root.position;
+    this.sunLight.target.position.copy(focus);
+    this.sunLight.position.set(focus.x + 42, focus.y + 72, focus.z + 32);
+
+    this.renderer.render(this.scene, this.camera);
+  };
+
+  private updateShowcaseOrPodium(dt: number): void {
+    if (!this.isDraggingOrbit) {
+      this.orbitYaw += dt * (this.phase === 'garage' ? 0.24 : 0.28);
+    }
+    const target = this.localRig.root.position;
+    const horiz = Math.cos(this.orbitPitch) * this.orbitDist;
+    const vert = Math.sin(this.orbitPitch) * this.orbitDist + 0.45;
+
+    // Frame the 3D kart cleanly beside the docked panel:
+    // - Lobby panel sits on LEFT -> shift look target left in screen space so kart sits proudly on the RIGHT!
+    // - Garage panel sits on RIGHT -> shift look target right in screen space so kart sits cleanly on the LEFT!
+    const wideScreen = (this.container.clientWidth || window.innerWidth) >= 720;
+    const screenShift =
+      !wideScreen || this.phase === 'podium'
+        ? 0
+        : this.phase === 'lobby'
+          ? -0.78
+          : 0.62;
+
+    // Camera right vector in XZ plane for current orbitYaw
+    const camRightX = Math.cos(this.orbitYaw);
+    const camRightZ = -Math.sin(this.orbitYaw);
+
+    this.tmpVec2.set(
+      target.x + camRightX * screenShift,
+      target.y + 0.50,
+      target.z + camRightZ * screenShift
+    );
+    this.tmpVec.set(
+      this.tmpVec2.x + Math.sin(this.orbitYaw) * horiz,
+      target.y + vert,
+      this.tmpVec2.z + Math.cos(this.orbitYaw) * horiz
+    );
+
+    this.camPos.lerp(this.tmpVec, 1 - Math.exp(-8 * dt));
+    this.camLook.lerp(this.tmpVec2, 1 - Math.exp(-10 * dt));
+
+    this.camera.up.set(0, 1, 0);
+    this.camera.position.copy(this.camPos);
+    this.camera.lookAt(this.camLook);
+
+    if (Math.abs(this.camera.fov - 44) > 0.1) {
+      this.camera.fov += (44 - this.camera.fov) * (1 - Math.exp(-6 * dt));
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  private updateRacing(dt: number, nowMs: number): void {
+    // Pass normalized speed for speed-sensitive steering damping
+    const controls = this.input.poll(dt, this.lastSpeedNorm);
+
+    let controlsLocked = false;
+    if (this.phase === 'countdown') {
+      controlsLocked = true;
+      this.countdownTimer -= dt;
+      const step = Math.ceil(this.countdownTimer);
+      if (step !== this.lastCountdownStep && step >= 1 && step <= 3) {
+        this.lastCountdownStep = step;
+        this.countdownValue = step;
+        this.sound.playCountdownBeep(false);
+      }
+      if (this.countdownTimer <= 0) {
+        this.phase = 'racing';
+        this.countdownValue = 'GO';
+        this.goBannerTimer = 1.05;
+        this.raceStartTimeMs = nowMs;
+        this.lapStartTimeMs = nowMs;
+        this.sound.playCountdownBeep(true);
+      }
+    } else if (this.goBannerTimer > 0) {
+      this.goBannerTimer -= dt;
+      if (this.goBannerTimer <= 0) {
+        this.countdownValue = null;
+      }
+    }
+
+    if (controls.respawnPressed && !controlsLocked) {
+      this.triggerInstantRespawn();
+    }
+    if (controls.cameraPressed) {
+      this.cycleCameraMode();
+    }
+
+    const out = this.physics.step(
+      dt,
+      controls,
+      this.derivedStats,
+      this.assets.roadCollider,
+      this.assets.wallCollider,
+      this.assets.kerbZones,
+      this.assets.roadNormalMatrix,
+      this.assets.wallNormalMatrix,
+      controlsLocked
+    );
+    this.lastSpeedNorm = out.speedNorm;
+
+    // Apply transform, suspension jolt, wheel/steering kinematics, and driver_head apex look + lean!
+    this.localRig.root.position.copy(out.position);
+    this.localRig.root.quaternion.copy(out.quaternion);
+    this.localRig.applyTuningVisuals(this.derivedStats, out.chassisJoltY);
+    this.localRig.updateKinematics(out.forwardSpeedMs, out.steerAngleRad, dt);
+
+    // Sync 5-speed gearbox shifts & real RPM directly into the warm procedural engine synth!
+    if (out.shiftEvent) {
+      this.sound.triggerShift(out.shiftEvent);
+    }
+    this.sound.updateDriving(
+      true,
+      out.speedNorm,
+      out.rpmRatio,
+      controls.throttle,
+      out.slipIntensity,
+      out.onKerbZone ? Math.min(1, Math.abs(out.forwardSpeedMs) / 14) : 0,
+      out.isBottomingOut
+    );
+    if (out.wallImpactStrength > 0.1) {
+      this.sound.playWallBump(out.wallImpactStrength);
+    }
+
+    // Drift smoke puffs & kerb bottom-out sparks
+    this.emitDustAccum += dt;
+    if (this.emitDustAccum > 0.032) {
+      if (out.isBottomingOut) {
+        this.emitDustAccum = 0;
+        this.tmpVec.set(0, 0.08, 0.25).applyQuaternion(out.quaternion).add(out.position);
+        this.particles.emit(this.tmpVec, true);
+        this.tmpVec.set(0, 0.08, -0.35).applyQuaternion(out.quaternion).add(out.position);
+        this.particles.emit(this.tmpVec, true);
+      } else if (out.slipIntensity > 0.22) {
+        this.emitDustAccum = 0;
+        this.tmpVec.set(-0.6, 0.08, 0.68).applyQuaternion(out.quaternion).add(out.position);
+        this.particles.emit(this.tmpVec, false);
+        this.tmpVec.set(0.6, 0.08, 0.68).applyQuaternion(out.quaternion).add(out.position);
+        this.particles.emit(this.tmpVec, false);
+      }
+    }
+
+    if (this.phase === 'racing') {
+      this.checkOrderedCheckpoints(nowMs);
+    }
+
+    // Multi-Camera System: Chase Cam, Close Action Cam, FPP Helmet Cam, T-Cam TV Pod
+    this.updateDrivingCamera(dt, nowMs, out.position, out.quaternion, out.speedNorm, out.steerAngleRad, out.signedSlipRad, out.isDrifting, out.driftBoostActive);
+
+    // Broadcast 20 Hz throttled telemetry
+    const prog = this.computeProgressScore(this.currentLap, this.nextCpIndex, out.position);
+    this.callbacks.onSendTelemetry({
+      id: this.localId,
+      name: this.localName,
+      color: this.localColor,
+      p: [
+        Math.round(out.position.x * 100) / 100,
+        Math.round(out.position.y * 100) / 100,
+        Math.round(out.position.z * 100) / 100,
+      ],
+      q: [
+        Math.round(out.quaternion.x * 1000) / 1000,
+        Math.round(out.quaternion.y * 1000) / 1000,
+        Math.round(out.quaternion.z * 1000) / 1000,
+        Math.round(out.quaternion.w * 1000) / 1000,
+      ],
+      v: Math.round(out.forwardSpeedMs * 10) / 10,
+      st: Math.round(out.steerAngleRad * 100) / 100,
+      sl: Math.round(out.slipIntensity * 100) / 100,
+      lap: this.currentLap,
+      cp: this.nextCpIndex,
+      prog: Math.round(prog),
+      fin: this.localFinished,
+      finMs: Math.round(this.localFinishTotalMs),
+      bestMs: Math.round(this.bestLapMs ?? 0),
+      rh: this.localTuning.rideHeight,
+      rw: this.localTuning.rearWing,
+    });
+
+    if (nowMs - this.lastHudEmit > 50) {
+      this.lastHudEmit = nowMs;
+      const rankings = this.getLiveResults();
+      const myRank = rankings.find((r) => r.isLocal)?.position ?? 1;
+
+      this.callbacks.onHudUpdate({
+        speedKmh: out.speedKmh,
+        gearLabel: out.gearLabel,
+        rpmRatio: out.rpmRatio,
+        rpmValue: out.rpmValue,
+        lap: this.currentLap,
+        totalLaps: TOTAL_LAPS,
+        position: myRank,
+        totalRacers: rankings.length,
+        raceTimeMs: this.phase === 'racing' ? Math.max(0, nowMs - this.raceStartTimeMs) : 0,
+        currentLapMs: this.phase === 'racing' ? Math.max(0, nowMs - this.lapStartTimeMs) : 0,
+        bestLapMs: this.bestLapMs,
+        checkpointIndex: this.nextCpIndex,
+        totalCheckpoints: this.assets.checkpoints.length,
+        isDrifting: out.isDrifting,
+        isBottomingOut: out.isBottomingOut,
+        countdownValue: this.countdownValue,
+        checkpointFlash: this.checkpointFlash,
+        cameraMode: this.cameraMode,
+        cameraToast: this.cameraToast,
+      });
+    }
+  }
+
+  private updateDrivingCamera(
+    dt: number,
+    nowMs: number,
+    kartPos: THREE.Vector3,
+    kartQuat: THREE.Quaternion,
+    speedNorm: number,
+    steerRad: number,
+    signedSlipRad: number,
+    isDrifting: boolean,
+    driftBoostActive: boolean
+  ): void {
+    const fwd = this.tmpVec.set(0, 0, -1).applyQuaternion(kartQuat);
+    const right = this.tmpRight.set(1, 0, 0).applyQuaternion(kartQuat);
+    const up = this.tmpUp.set(0, 1, 0).applyQuaternion(kartQuat);
+
+    let targetFov = BASE_RACE_FOV + speedNorm * (MAX_RACE_FOV - BASE_RACE_FOV) + (driftBoostActive ? 2.5 : 0);
+
+    if (this.cameraMode === 'fpp') {
+      // 3. FPP Helmet Cam: mounted right at driver's eye level inside cockpit (follows Ride Height & jolts!)
+      const vib = speedNorm * speedNorm;
+      const vibX = Math.sin(nowMs * 0.055) * 0.0035 * vib;
+      const vibY = Math.cos(nowMs * 0.078) * 0.004 * vib;
+      this.tmpLocalMount.set(vibX, 0.425 + vibY, 0.085);
+      this.localRig.getChassisLocalPointWorld(this.tmpLocalMount, this.camPos);
+
+      // Subtle head-look yaw (~7.5 deg into corners) and slight horizon roll (~3 deg)
+      const turnNorm = THREE.MathUtils.clamp(steerRad / 0.36, -1, 1);
+      const targetYaw = turnNorm * THREE.MathUtils.degToRad(7.5);
+      const targetRoll = turnNorm * THREE.MathUtils.degToRad(3.0) + Math.sin(nowMs * 0.042) * 0.004 * vib;
+      const headSmooth = 1 - Math.exp(-10 * dt);
+      this.fppLookYaw += (targetYaw - this.fppLookYaw) * headSmooth;
+      this.fppHorizonRoll += (targetRoll - this.fppHorizonRoll) * headSmooth;
+
+      // Slight downward pitch (-5.5 deg) so steering wheel, nosecone, and turning front wheels frame cleanly!
+      this.tmpEulerCam.set(THREE.MathUtils.degToRad(-5.5), this.fppLookYaw, this.fppHorizonRoll, 'YXZ');
+      this.tmpQuatLook.setFromEuler(this.tmpEulerCam);
+      this.tmpQuatCam.copy(kartQuat).multiply(this.tmpQuatLook);
+
+      this.camera.position.copy(this.camPos);
+      this.camera.quaternion.copy(this.tmpQuatCam);
+      targetFov = 70 + speedNorm * 8 + (driftBoostActive ? 2.5 : 0);
+    } else if (this.cameraMode === 'tcam') {
+      // 4. T-Cam (Roll-Hoop TV Pod): classic Formula broadcast view showing the turning helmet & full front end
+      this.tmpLocalMount.set(0, 0.84, 1.05);
+      this.localRig.getChassisLocalPointWorld(this.tmpLocalMount, this.tmpVec2);
+      this.camPos.lerp(this.tmpVec2, 1 - Math.exp(-24 * dt));
+
+      this.tmpDesiredLook
+        .copy(kartPos)
+        .addScaledVector(fwd, 6.5)
+        .addScaledVector(up, 0.22);
+      this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-22 * dt));
+
+      this.camera.up.copy(up).lerp(new THREE.Vector3(0, 1, 0), 0.65).normalize();
+      this.camera.position.copy(this.camPos);
+      this.camera.lookAt(this.camLook);
+      targetFov = 68 + speedNorm * 10 + (driftBoostActive ? 2.0 : 0);
+    } else if (this.cameraMode === 'close') {
+      // 2. Close Action Cam: lower, closer behind rear wing with wider FOV for visceral speed!
+      const targetSwing = THREE.MathUtils.clamp(
+        steerRad * (isDrifting ? 1.85 : 0.8) + signedSlipRad * 1.1,
+        -0.95,
+        0.95
+      );
+      this.camSwing += (targetSwing - this.camSwing) * (1 - Math.exp(-6.5 * dt));
+
+      const followDist = 3.35 + speedNorm * 0.45 + (driftBoostActive ? 0.25 : 0);
+      const followHeight = 1.38 + speedNorm * 0.12;
+
+      this.tmpVec2
+        .copy(kartPos)
+        .addScaledVector(fwd, -followDist)
+        .addScaledVector(right, this.camSwing);
+      this.tmpVec2.y += followHeight;
+
+      this.tmpDesiredLook
+        .copy(kartPos)
+        .addScaledVector(fwd, 6.2)
+        .addScaledVector(right, -this.camSwing * 0.45);
+      this.tmpDesiredLook.y += 0.62;
+
+      this.camPos.lerp(this.tmpVec2, 1 - Math.exp(-12.5 * dt));
+      this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-16.0 * dt));
+
+      this.camera.up.set(0, 1, 0);
+      this.camera.position.copy(this.camPos);
+      this.camera.lookAt(this.camLook);
+      targetFov = 68 + speedNorm * 12 + (driftBoostActive ? 3.0 : 0);
+    } else {
+      // 1. Chase Cam (Default): smooth dynamic third-person view behind kart with drift apex swing-out
+      const targetSwing = THREE.MathUtils.clamp(
+        steerRad * (isDrifting ? 2.6 : 1.1) + signedSlipRad * 1.4,
+        -1.35,
+        1.35
+      );
+      this.camSwing += (targetSwing - this.camSwing) * (1 - Math.exp(-5.5 * dt));
+
+      const followDist = 5.1 + speedNorm * 0.85 + (driftBoostActive ? 0.35 : 0);
+      const followHeight = 2.22 + speedNorm * 0.18;
+
+      this.tmpVec2
+        .copy(kartPos)
+        .addScaledVector(fwd, -followDist)
+        .addScaledVector(right, this.camSwing);
+      this.tmpVec2.y += followHeight;
+
+      this.tmpDesiredLook
+        .copy(kartPos)
+        .addScaledVector(fwd, 5.8)
+        .addScaledVector(right, -this.camSwing * 0.55);
+      this.tmpDesiredLook.y += 0.72;
+
+      this.camPos.lerp(this.tmpVec2, 1 - Math.exp(-9.5 * dt));
+      this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-13.5 * dt));
+
+      this.camera.up.set(0, 1, 0);
+      this.camera.position.copy(this.camPos);
+      this.camera.lookAt(this.camLook);
+    }
+
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-7.0 * dt));
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  private updateRemoteKarts(dt: number): void {
+    const smoothPos = 1 - Math.exp(-14.0 * dt);
+    const smoothRot = 1 - Math.exp(-14.0 * dt);
+
+    for (const rem of this.remotes.values()) {
+      rem.rig.root.position.lerp(rem.targetPos, smoothPos);
+      rem.rig.root.quaternion.slerp(rem.targetQuat, smoothRot);
+      // Smoothly animates remote wheels, steering wheel, AND rival driver_head yaw + roll lean!
+      rem.rig.updateKinematics(rem.speed, rem.steer, dt);
+    }
+  }
+
+  public dispose(): void {
+    cancelAnimationFrame(this.animFrameId);
+    window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    this.input.dispose();
+    this.localRig.dispose();
+    this.particles.dispose();
+    for (const rem of this.remotes.values()) {
+      rem.rig.dispose();
+    }
+    this.renderer.dispose();
+  }
+}

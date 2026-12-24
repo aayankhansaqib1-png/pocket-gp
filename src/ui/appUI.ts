@@ -1,0 +1,1049 @@
+import {
+  KART_COLOR_PRESETS,
+  type GamePhase,
+  type HudSnapshot,
+  type LeaderboardRow,
+  type PlayerMeta,
+  type RaceResult,
+  type TuningConfig,
+} from '../types';
+import { computeDerivedStats, TUNING_PRESETS } from '../game/tuning';
+import { isTouchDevice } from '../game/input';
+
+export interface AppUIActions {
+  onNameChange: (name: string) => void;
+  onColorChange: (hex: string) => void;
+  onCreateRoom: () => void;
+  onJoinRoom: (code: string) => void;
+  onStartSolo: () => void;
+  onLeaveRoom: () => void;
+  onHostStartGarage: () => void;
+  onTuningChange: (tuning: TuningConfig) => void;
+  onToggleReady: () => void;
+  onHostSkipGarage: () => void;
+  onRespawn: () => void;
+  onCycleCamera: () => void;
+  onToggleMute: () => boolean;
+  onTouchInput: (control: 'left' | 'right' | 'gas' | 'brake', pressed: boolean) => void;
+  onLoadLeaderboard: (tab: 'points' | 'fastest_lap') => Promise<{ rows: LeaderboardRow[]; source: 'supabase' | 'local' }>;
+  onRematchGarage: () => void;
+  onReturnLobby: () => void;
+}
+
+export function formatTimeMs(ms: number): string {
+  if (!ms || ms <= 0 || !Number.isFinite(ms)) return '--:--.--';
+  const totalCs = Math.floor(ms / 10);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const sec = totalSec % 60;
+  const min = Math.floor(totalSec / 60);
+  return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function ordinal(n: number): string {
+  const s = ['th', 'st', 'nd', 'rd'];
+  const v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export class AppUI {
+  private readonly root: HTMLElement;
+  private readonly actions: AppUIActions;
+  private readonly touchMode: boolean;
+
+  private phase: GamePhase = 'lobby';
+  private inRoom = false;
+  private isSolo = true;
+  private canMultiplayer = false;
+  private roomCode = 'SOLO';
+  private localId = '';
+  private playerName = 'Driver';
+  private kartColor: string = KART_COLOR_PRESETS[0].hex;
+  private players: PlayerMeta[] = [];
+  private tuning: TuningConfig = { rideHeight: 50, rearWing: 50, finalDrive: 50, tirePressure: 50 };
+  private garageSecondsLeft = 90;
+  private muted = false;
+  private connectionStatus = 'Ready';
+  private joinCodeInput = '';
+  private copyFeedback = false;
+
+  // Podium & Leaderboard state
+  private roomResults: RaceResult[] = [];
+  private lbTab: 'points' | 'fastest_lap' = 'points';
+  private lbRows: LeaderboardRow[] = [];
+  private lbSource: 'supabase' | 'local' = 'local';
+  private lbLoading = false;
+
+  // Live HUD DOM references (updated at 20 Hz without rebuilding DOM)
+  private hudEls: {
+    pos?: HTMLElement | null;
+    lap?: HTMLElement | null;
+    sectors?: HTMLElement | null;
+    timer?: HTMLElement | null;
+    bestLap?: HTMLElement | null;
+    speed?: HTMLElement | null;
+    gearBadge?: HTMLElement | null;
+    gearNum?: HTMLElement | null;
+    rpmFill?: HTMLElement | null;
+    rpmText?: HTMLElement | null;
+    driftBadge?: HTMLElement | null;
+    countdownBox?: HTMLElement | null;
+    flashBox?: HTMLElement | null;
+    camToast?: HTMLElement | null;
+  } = {};
+
+  private loadingOverlay: HTMLElement;
+  private stageContainer: HTMLElement;
+  private hasRenderedStage = false;
+
+  constructor(root: HTMLElement, actions: AppUIActions, canMultiplayer: boolean, initialJoinCode: string) {
+    this.root = root;
+    this.actions = actions;
+    this.canMultiplayer = canMultiplayer;
+    this.joinCodeInput = initialJoinCode;
+    this.touchMode = isTouchDevice();
+
+    // Persistent Portrait-to-Landscape Mobile Guard
+    const rotateOverlay = document.createElement('div');
+    rotateOverlay.className = 'rotate-overlay';
+    rotateOverlay.innerHTML = `
+      <svg class="rotate-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="6" y="2" width="12" height="20" rx="2.5"></rect>
+        <line x1="12" y1="18" x2="12.01" y2="18"></line>
+      </svg>
+      <h2 style="font-size:20px;font-weight:900;">Rotate your phone to landscape</h2>
+      <p style="font-size:14px;color:#475569;max-width:290px;">
+        Pocket GP uses wide landscape thumb controls for steering, gas, and drifting.
+      </p>
+    `;
+    this.root.appendChild(rotateOverlay);
+
+    // Stage container for active phase UI
+    this.stageContainer = document.createElement('div');
+    this.stageContainer.className = 'ui-stage';
+    this.root.appendChild(this.stageContainer);
+
+    // Loading overlay
+    this.loadingOverlay = document.createElement('div');
+    this.loadingOverlay.className = 'loading-overlay';
+    this.loadingOverlay.innerHTML = `
+      <div class="glass-strong loading-card">
+        <div class="brand-pill">OPEN-WHEEL MULTIPLAYER SPRINT</div>
+        <h1 class="lobby-title" style="font-size:24px;margin-top:10px;">POCKET GP</h1>
+        <p id="load-label" style="font-size:13px;color:#475569;margin-top:6px;">Initializing Draco 3D loader...</p>
+        <div class="progress-track"><div id="load-fill" class="progress-fill" style="width:12%"></div></div>
+      </div>
+    `;
+    this.root.appendChild(this.loadingOverlay);
+  }
+
+  public setLoadingProgress(pct: number, label: string): void {
+    const fill = this.loadingOverlay.querySelector('#load-fill') as HTMLElement | null;
+    const lbl = this.loadingOverlay.querySelector('#load-label') as HTMLElement | null;
+    if (fill) fill.style.width = `${Math.max(8, Math.min(100, pct))}%`;
+    if (lbl) lbl.textContent = label;
+  }
+
+  public hideLoading(): void {
+    this.loadingOverlay.style.display = 'none';
+  }
+
+  public setState(patch: Partial<{
+    phase: GamePhase;
+    inRoom: boolean;
+    isSolo: boolean;
+    roomCode: string;
+    localId: string;
+    playerName: string;
+    kartColor: string;
+    players: PlayerMeta[];
+    tuning: TuningConfig;
+    garageSecondsLeft: number;
+    connectionStatus: string;
+    roomResults: RaceResult[];
+  }>): void {
+    const prevPhase = this.phase;
+    const prevInRoom = this.inRoom;
+    Object.assign(this, patch);
+
+    // Always render at least once so initial Lobby mount is never skipped
+    if (!this.hasRenderedStage) {
+      this.hasRenderedStage = true;
+      this.render();
+      return;
+    }
+
+    // Avoid tearing down race HUD or garage sliders unnecessarily
+    if (this.phase === 'racing' || this.phase === 'countdown') {
+      if (prevPhase !== 'racing' && prevPhase !== 'countdown') {
+        this.render();
+      }
+      return;
+    }
+
+    if (this.phase === 'garage' && prevPhase === 'garage') {
+      // Patch countdown & player readiness without interrupting active slider drag!
+      this.patchGarageDynamic();
+      return;
+    }
+
+    if (this.phase === 'lobby' && prevPhase === 'lobby' && prevInRoom === this.inRoom && !this.inRoom) {
+      // Only update swatch selection highlight so typing in the name input never loses focus
+      this.patchLobbyQuick();
+      return;
+    }
+
+    this.render();
+
+    if (this.phase === 'podium' && prevPhase !== 'podium') {
+      void this.refreshLeaderboard();
+    }
+  }
+
+  public updateGarageTimer(secondsLeft: number): void {
+    this.garageSecondsLeft = secondsLeft;
+    const el = this.stageContainer.querySelector('#garage-timer') as HTMLElement | null;
+    if (el) {
+      const m = Math.floor(secondsLeft / 60);
+      const s = secondsLeft % 60;
+      el.textContent = `${m}:${String(s).padStart(2, '0')}`;
+      el.style.color = secondsLeft <= 15 ? '#dc2626' : '#0f172a';
+    }
+  }
+
+  private patchLobbyQuick(): void {
+    document.documentElement.style.setProperty('--livery-accent', this.kartColor);
+    this.stageContainer.querySelectorAll('.swatch').forEach((el) => {
+      const hex = (el as HTMLElement).dataset.hex;
+      el.classList.toggle('active', hex === this.kartColor);
+    });
+  }
+
+  private patchGarageDynamic(): void {
+    this.updateGarageTimer(this.garageSecondsLeft);
+    const me = this.players.find((p) => p.id === this.localId);
+    const readyCount = this.players.filter((p) => p.ready).length;
+    const readyPill = this.stageContainer.querySelector('#garage-ready-count') as HTMLElement | null;
+    if (readyPill) {
+      readyPill.textContent = `${readyCount}/${this.players.length} Ready`;
+    }
+    const readyBtn = this.stageContainer.querySelector('#btn-toggle-ready') as HTMLButtonElement | null;
+    if (readyBtn && me) {
+      readyBtn.textContent = me.ready ? '✓ Ready — Waiting...' : 'Mark Ready';
+      readyBtn.className = me.ready ? 'btn btn-success' : 'btn btn-secondary';
+    }
+    this.patchGarageStats();
+  }
+
+  private patchGarageStats(): void {
+    const stats = computeDerivedStats(this.tuning);
+    const d = stats.display;
+    const set = (id: string, txt: string) => {
+      const el = this.stageContainer.querySelector(`#${id}`);
+      if (el) el.textContent = txt;
+    };
+    set('val-rh', `${d.rideHeightMm} mm`);
+    set('val-rw', `${d.wingAngleDeg}°`);
+    set('val-fd', d.finalDriveRatio);
+    set('val-tp', d.tirePsi);
+    set('spec-top', `${d.estTopKmh} km/h`);
+    set('spec-acc', `${d.accelScore}/100`);
+    set('spec-grp', `${d.gripScore}/100`);
+    set('spec-stb', `${d.stabilityScore}/100`);
+
+    const warn = this.stageContainer.querySelector('#kerb-warn') as HTMLElement | null;
+    if (warn) {
+      warn.style.display = stats.bottomOutRisk > 0.05 ? 'block' : 'none';
+    }
+  }
+
+  public updateHud(hud: HudSnapshot): void {
+    if (this.phase !== 'racing' && this.phase !== 'countdown') return;
+
+    if (this.hudEls.pos) {
+      this.hudEls.pos.textContent = `${ordinal(hud.position)} / ${hud.totalRacers}`;
+    }
+    if (this.hudEls.lap) {
+      this.hudEls.lap.textContent = `${hud.lap} / ${hud.totalLaps}`;
+    }
+    if (this.hudEls.sectors) {
+      const dots = this.hudEls.sectors.children;
+      for (let i = 0; i < dots.length; i++) {
+        dots[i].classList.toggle('done', i < hud.checkpointIndex);
+      }
+    }
+    if (this.hudEls.timer) {
+      this.hudEls.timer.textContent = formatTimeMs(hud.currentLapMs);
+    }
+    if (this.hudEls.bestLap) {
+      this.hudEls.bestLap.textContent = hud.bestLapMs ? `BEST ${formatTimeMs(hud.bestLapMs)}` : 'BEST --:--.--';
+    }
+    if (this.hudEls.speed) {
+      this.hudEls.speed.textContent = String(hud.speedKmh);
+    }
+    if (this.hudEls.gearNum) {
+      this.hudEls.gearNum.textContent = hud.gearLabel;
+    }
+    if (this.hudEls.gearBadge) {
+      this.hudEls.gearBadge.classList.toggle('redline', hud.rpmRatio >= 0.87 && hud.gearLabel !== 'R');
+      this.hudEls.gearBadge.classList.toggle('reverse', hud.gearLabel === 'R');
+    }
+    if (this.hudEls.rpmFill) {
+      this.hudEls.rpmFill.style.width = `${Math.min(100, Math.round(hud.rpmRatio * 100))}%`;
+    }
+    if (this.hudEls.rpmText) {
+      this.hudEls.rpmText.textContent = `${(hud.rpmValue / 1000).toFixed(1)}k`;
+    }
+    if (this.hudEls.driftBadge) {
+      this.hudEls.driftBadge.style.opacity = hud.isDrifting ? '1' : '0';
+    }
+    if (this.hudEls.countdownBox) {
+      if (hud.countdownValue !== null) {
+        const isGo = hud.countdownValue === 'GO';
+        const lit = isGo ? 3 : 4 - Number(hud.countdownValue);
+        this.hudEls.countdownBox.style.display = 'flex';
+        this.hudEls.countdownBox.innerHTML = `
+          <div class="glass-strong start-lights">
+            <span class="start-lamp ${isGo ? 'green' : lit >= 1 ? 'red' : ''}"></span>
+            <span class="start-lamp ${isGo ? 'green' : lit >= 2 ? 'red' : ''}"></span>
+            <span class="start-lamp ${isGo ? 'green' : lit >= 3 ? 'red' : ''}"></span>
+          </div>
+          <div class="countdown-text" style="color:${isGo ? '#059669' : '#0f172a'}">${hud.countdownValue}</div>
+        `;
+      } else {
+        this.hudEls.countdownBox.style.display = 'none';
+      }
+    }
+    if (this.hudEls.flashBox) {
+      if (hud.isBottomingOut) {
+        this.hudEls.flashBox.style.display = 'inline-flex';
+        this.hudEls.flashBox.className = 'flash-pill flash-danger';
+        this.hudEls.flashBox.textContent = '⚠ FLOOR BOTTOMING OUT — KERB SCRAPE';
+      } else if (hud.checkpointFlash) {
+        this.hudEls.flashBox.style.display = 'inline-flex';
+        this.hudEls.flashBox.className = 'flash-pill glass-strong';
+        this.hudEls.flashBox.textContent = hud.checkpointFlash;
+      } else {
+        this.hudEls.flashBox.style.display = 'none';
+      }
+    }
+    if (this.hudEls.camToast) {
+      if (hud.cameraToast) {
+        this.hudEls.camToast.style.display = 'inline-flex';
+        this.hudEls.camToast.textContent = hud.cameraToast;
+      } else {
+        this.hudEls.camToast.style.display = 'none';
+      }
+    }
+  }
+
+  public async refreshLeaderboard(): Promise<void> {
+    this.lbLoading = true;
+    this.renderLeaderboardBody();
+    const res = await this.actions.onLoadLeaderboard(this.lbTab);
+    this.lbRows = res.rows;
+    this.lbSource = res.source;
+    this.lbLoading = false;
+    this.renderLeaderboardBody();
+  }
+
+  private renderLeaderboardBody(): void {
+    const body = this.stageContainer.querySelector('#lb-body');
+    const src = this.stageContainer.querySelector('#lb-source');
+    if (src) {
+      src.textContent = this.lbSource === 'supabase' ? 'Global Leaderboard' : 'Local Records';
+    }
+    if (!body) return;
+    if (this.lbLoading) {
+      body.innerHTML = `<tr><td colspan="4" style="text-align:center;color:#64748b;padding:16px;">Loading leaderboard...</td></tr>`;
+      return;
+    }
+    if (this.lbRows.length === 0) {
+      body.innerHTML = `<tr><td colspan="4" style="text-align:center;color:#64748b;padding:16px;">Complete a 3-lap race to set the first record!</td></tr>`;
+      return;
+    }
+    body.innerHTML = this.lbRows
+      .slice(0, 12)
+      .map(
+        (r, i) => `
+      <tr>
+        <td class="mono">${i + 1}</td>
+        <td>
+          <span style="display:inline-flex;align-items:center;gap:6px;">
+            <span class="player-dot" style="background:${escapeHtml(r.kart_color)}"></span>
+            ${escapeHtml(r.player_name)}
+          </span>
+        </td>
+        <td class="mono" style="color:${this.lbTab === 'points' ? '#0e5fd8' : '#0f172a'};font-weight:800;">
+          ${r.points} pts
+        </td>
+        <td class="mono" style="color:${this.lbTab === 'fastest_lap' ? '#059669' : '#475569'};">
+          ${formatTimeMs(r.best_lap_ms)}
+        </td>
+      </tr>`
+      )
+      .join('');
+  }
+
+  private render(): void {
+    if (this.phase === 'lobby') {
+      this.renderLobby();
+    } else if (this.phase === 'garage') {
+      this.renderGarage();
+    } else if (this.phase === 'countdown' || this.phase === 'racing') {
+      this.renderRaceHud();
+    } else if (this.phase === 'podium') {
+      this.renderPodium();
+    }
+  }
+
+  private speakerIconSvg(muted: boolean): string {
+    return muted
+      ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`
+      : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>`;
+  }
+
+  private cameraIconSvg(): string {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="4"></circle></svg>`;
+  }
+
+  private respawnIconSvg(): string {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path></svg>`;
+  }
+
+  private muteButtonHtml(): string {
+    return `<button id="btn-mute" class="icon-btn ${this.muted ? 'muted' : ''}" title="${this.muted ? 'Unmute Sound Effects' : 'Mute Sound Effects'}" aria-label="Toggle Sound Effects">${this.speakerIconSvg(this.muted)}</button>`;
+  }
+
+  private bindMuteButton(): void {
+    const btn = this.stageContainer.querySelector('#btn-mute');
+    btn?.addEventListener('click', () => {
+      this.muted = this.actions.onToggleMute();
+      btn.classList.toggle('muted', this.muted);
+      btn.setAttribute('title', this.muted ? 'Unmute Sound Effects' : 'Mute Sound Effects');
+      btn.innerHTML = this.speakerIconSvg(this.muted);
+    });
+  }
+
+  private renderLobby(): void {
+    document.documentElement.style.setProperty('--livery-accent', this.kartColor);
+    const me = this.players.find((p) => p.id === this.localId);
+    const isHost = me?.isHost ?? true;
+    const shareUrl = `${window.location.origin}${window.location.pathname}?room=${this.roomCode}`;
+
+    this.stageContainer.innerHTML = `
+      <div class="top-bar" style="justify-content:flex-end;">
+        <div>${this.muteButtonHtml()}</div>
+      </div>
+
+      <div class="lobby-wrap">
+        <div class="glass-strong lobby-card">
+          <div class="livery-stripe"></div>
+          <div style="margin-top:2px;">
+            <div class="brand-pill">OPEN-WHEEL MULTIPLAYER SPRINT</div>
+            <h1 class="lobby-title" style="margin-top:8px;">POCKET GP</h1>
+            <p class="lobby-sub">6-Sector Circuit · 3D Tuning Garage · 3-Lap Sprint</p>
+          </div>
+
+          <div class="lobby-divider"></div>
+
+          ${
+            !this.inRoom
+              ? `
+            <div>
+              <label class="field-label" for="input-name">Driver Name</label>
+              <input id="input-name" class="text-input" maxlength="20" placeholder="Enter driver name" value="${escapeHtml(this.playerName)}" />
+            </div>
+
+            <div>
+              <span class="field-label">Kart Livery</span>
+              <div class="swatches">
+                ${KART_COLOR_PRESETS.map(
+                  (c) => `
+                  <button
+                    class="swatch ${c.hex === this.kartColor ? 'active' : ''}"
+                    data-hex="${c.hex}"
+                    title="${c.name}"
+                    style="background:${c.hex}"
+                  ></button>`
+                ).join('')}
+              </div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:2px;">
+              <button id="btn-solo" class="btn btn-primary">
+                Solo Practice
+              </button>
+
+              <button id="btn-create-room" class="btn btn-secondary" ${!this.canMultiplayer ? 'disabled title="Configure Supabase to enable multiplayer rooms"' : ''}>
+                Create Room
+              </button>
+
+              <div class="join-row">
+                <input id="input-room-code" class="text-input mono" maxlength="4" placeholder="CODE" value="${escapeHtml(this.joinCodeInput)}" ${!this.canMultiplayer ? 'disabled' : ''} />
+                <button id="btn-join-room" class="btn btn-secondary" style="flex:1;" ${!this.canMultiplayer ? 'disabled' : ''}>
+                  Join Room
+                </button>
+              </div>
+            </div>
+          `
+              : `
+            <div class="room-code-box">
+              <div>
+                <div class="field-label" style="margin-bottom:2px;">Room Code</div>
+                <div class="room-code-val mono">${escapeHtml(this.roomCode)}</div>
+              </div>
+              <button id="btn-copy-link" class="btn btn-secondary" style="padding:8px 13px;font-size:12px;">
+                ${this.copyFeedback ? '✓ Copied!' : 'Copy Invite'}
+              </button>
+            </div>
+
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <span class="field-label" style="margin:0;">Grid Roster (${this.players.length})</span>
+                <span style="font-size:11px;color:#475569;font-weight:600;">${escapeHtml(this.connectionStatus)}</span>
+              </div>
+              <div class="player-list">
+                ${this.players
+                  .map(
+                    (p) => `
+                  <div class="player-row">
+                    <span style="display:inline-flex;align-items:center;gap:8px;">
+                      <span class="player-dot" style="background:${escapeHtml(p.color)}"></span>
+                      <span>${escapeHtml(p.name)}${p.id === this.localId ? ' (You)' : ''}</span>
+                    </span>
+                    <span style="display:inline-flex;gap:5px;align-items:center;">
+                      <span class="mono" style="font-size:11px;color:#64748b;">P${p.spawnIndex + 1}</span>
+                      ${p.isHost ? '<span class="badge badge-gold">Host</span>' : ''}
+                    </span>
+                  </div>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;margin-top:4px;">
+              <button id="btn-leave-room" class="btn btn-secondary">Leave</button>
+              ${
+                isHost
+                  ? `<button id="btn-host-start" class="btn btn-primary" style="flex:1;">Start Tuning Garage →</button>`
+                  : `<button class="btn btn-secondary" style="flex:1;" disabled>Waiting for Host...</button>`
+              }
+            </div>
+          `
+          }
+        </div>
+      </div>
+    `;
+
+    this.bindMuteButton();
+
+    const nameInput = this.stageContainer.querySelector('#input-name') as HTMLInputElement | null;
+    nameInput?.addEventListener('input', () => {
+      this.playerName = nameInput.value;
+      this.actions.onNameChange(nameInput.value);
+    });
+
+    this.stageContainer.querySelectorAll('.swatch').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const hex = (btn as HTMLElement).dataset.hex ?? KART_COLOR_PRESETS[0].hex;
+        this.kartColor = hex;
+        this.actions.onColorChange(hex);
+        this.patchLobbyQuick();
+      });
+    });
+
+    this.stageContainer.querySelector('#btn-create-room')?.addEventListener('click', () => {
+      this.actions.onCreateRoom();
+    });
+
+    const codeInput = this.stageContainer.querySelector('#input-room-code') as HTMLInputElement | null;
+    codeInput?.addEventListener('input', () => {
+      this.joinCodeInput = codeInput.value.toUpperCase();
+    });
+
+    this.stageContainer.querySelector('#btn-join-room')?.addEventListener('click', () => {
+      const code = (codeInput?.value ?? this.joinCodeInput).trim().toUpperCase();
+      if (code.length === 4) {
+        this.actions.onJoinRoom(code);
+      } else {
+        codeInput?.focus();
+      }
+    });
+
+    this.stageContainer.querySelector('#btn-solo')?.addEventListener('click', () => {
+      this.actions.onStartSolo();
+    });
+
+    this.stageContainer.querySelector('#btn-copy-link')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        this.copyFeedback = true;
+        this.renderLobby();
+        setTimeout(() => {
+          this.copyFeedback = false;
+          if (this.phase === 'lobby' && this.inRoom) this.renderLobby();
+        }, 1800);
+      } catch {
+        window.prompt('Copy Pocket GP invite link:', shareUrl);
+      }
+    });
+
+    this.stageContainer.querySelector('#btn-leave-room')?.addEventListener('click', () => {
+      this.actions.onLeaveRoom();
+    });
+
+    this.stageContainer.querySelector('#btn-host-start')?.addEventListener('click', () => {
+      this.actions.onHostStartGarage();
+    });
+  }
+
+  private renderGarage(): void {
+    const me = this.players.find((p) => p.id === this.localId);
+    const isHost = this.isSolo || (me?.isHost ?? true);
+    const readyCount = this.players.filter((p) => p.ready).length;
+    const m = Math.floor(this.garageSecondsLeft / 60);
+    const s = this.garageSecondsLeft % 60;
+
+    this.stageContainer.innerHTML = `
+      <div class="top-bar">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div class="glass-strong pill">
+            <span class="badge badge-blue">GARAGE</span>
+            <span id="garage-timer" class="mono" style="font-size:16px;font-weight:900;">${m}:${String(s).padStart(2, '0')}</span>
+          </div>
+          <div id="garage-ready-count" class="glass pill" style="font-size:12px;color:#475569;">
+            ${readyCount}/${this.players.length} Ready
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${this.muteButtonHtml()}
+          <button id="btn-back-lobby" class="btn btn-ghost glass">Lobby</button>
+        </div>
+      </div>
+
+      <div class="garage-wrap">
+        <div class="glass-strong garage-panel">
+          <div class="livery-stripe"></div>
+          <div style="margin-top:2px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <h2 style="font-size:17px;font-weight:900;font-style:italic;text-transform:uppercase;letter-spacing:-0.02em;">3D Setup Bay</h2>
+              <span class="badge badge-gold">Spec Engine</span>
+            </div>
+            <p style="font-size:11.5px;color:#475569;margin-top:2px;">Same engine for all drivers — tune chassis &amp; aero live.</p>
+          </div>
+
+          <div class="preset-row">
+            ${Object.entries(TUNING_PRESETS)
+              .map(([k, p]) => `<button class="preset-btn" data-preset="${k}" title="${p.desc}">${p.label}</button>`)
+              .join('')}
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <span class="slider-name">Ride Height</span>
+              <span id="val-rh" class="slider-val mono">48 mm</span>
+            </div>
+            <input id="sl-rh" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.rideHeight}" />
+            <div class="slider-hints"><span>Low Drag (Slammed)</span><span>Kerb Clearance</span></div>
+          </div>
+
+          <div id="kerb-warn" class="kerb-warn" style="display:none;">
+            ⚠ Low ride height will bottom out on Turn 3–4 sausage kerbs!
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <span class="slider-name">Rear Wing (Aero)</span>
+              <span id="val-rw" class="slider-val mono">12°</span>
+            </div>
+            <input id="sl-rw" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.rearWing}" />
+            <div class="slider-hints"><span>Straight Speed</span><span>Corner Downforce</span></div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <span class="slider-name">Final Drive (Gearing)</span>
+              <span id="val-fd" class="slider-val mono">3.90:1</span>
+            </div>
+            <input id="sl-fd" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.finalDrive}" />
+            <div class="slider-hints"><span>Top Speed (Tall)</span><span>Launch &amp; Exit (Short)</span></div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <span class="slider-name">Tire Pressure</span>
+              <span id="val-tp" class="slider-val mono">20.0 PSI</span>
+            </div>
+            <input id="sl-tp" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.tirePressure}" />
+            <div class="slider-hints"><span>Max Grip (Low)</span><span>Fast Roll / Drift (High)</span></div>
+          </div>
+
+          <div class="spec-grid">
+            <div class="spec-cell">
+              <div class="spec-label">Est. Top Speed</div>
+              <div id="spec-top" class="spec-value mono">122 km/h</div>
+            </div>
+            <div class="spec-cell">
+              <div class="spec-label">Acceleration</div>
+              <div id="spec-acc" class="spec-value mono">50/100</div>
+            </div>
+            <div class="spec-cell">
+              <div class="spec-label">Corner Grip</div>
+              <div id="spec-grp" class="spec-value mono">50/100</div>
+            </div>
+            <div class="spec-cell">
+              <div class="spec-label">Stability</div>
+              <div id="spec-stb" class="spec-value mono">50/100</div>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;margin-top:2px;">
+            ${
+              !this.isSolo
+                ? `<button id="btn-toggle-ready" class="btn ${me?.ready ? 'btn-success' : 'btn-secondary'}" style="flex:1;">
+                    ${me?.ready ? '✓ Ready — Waiting...' : 'Mark Ready'}
+                   </button>`
+                : ''
+            }
+            ${
+              isHost
+                ? `<button id="btn-skip-garage" class="btn btn-primary" style="flex:1;">
+                    ${this.isSolo ? 'Start 3-Lap Race →' : 'Skip / Ready All →'}
+                   </button>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bindMuteButton();
+    this.patchGarageStats();
+
+    const bindSlider = (id: string, key: keyof TuningConfig) => {
+      const el = this.stageContainer.querySelector(`#${id}`) as HTMLInputElement | null;
+      el?.addEventListener('input', () => {
+        this.tuning = { ...this.tuning, [key]: Number(el.value) };
+        this.patchGarageStats();
+        this.actions.onTuningChange(this.tuning);
+      });
+    };
+
+    bindSlider('sl-rh', 'rideHeight');
+    bindSlider('sl-rw', 'rearWing');
+    bindSlider('sl-fd', 'finalDrive');
+    bindSlider('sl-tp', 'tirePressure');
+
+    this.stageContainer.querySelectorAll('.preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = (btn as HTMLElement).dataset.preset;
+        if (!key || !TUNING_PRESETS[key]) return;
+        this.tuning = { ...TUNING_PRESETS[key].config };
+        const setSl = (id: string, v: number) => {
+          const el = this.stageContainer.querySelector(`#${id}`) as HTMLInputElement | null;
+          if (el) el.value = String(v);
+        };
+        setSl('sl-rh', this.tuning.rideHeight);
+        setSl('sl-rw', this.tuning.rearWing);
+        setSl('sl-fd', this.tuning.finalDrive);
+        setSl('sl-tp', this.tuning.tirePressure);
+        this.patchGarageStats();
+        this.actions.onTuningChange(this.tuning);
+      });
+    });
+
+    this.stageContainer.querySelector('#btn-toggle-ready')?.addEventListener('click', () => {
+      this.actions.onToggleReady();
+    });
+    this.stageContainer.querySelector('#btn-skip-garage')?.addEventListener('click', () => {
+      this.actions.onHostSkipGarage();
+    });
+    this.stageContainer.querySelector('#btn-back-lobby')?.addEventListener('click', () => {
+      this.actions.onReturnLobby();
+    });
+  }
+
+  private renderRaceHud(): void {
+    this.stageContainer.innerHTML = `
+      <div class="top-bar">
+        <div class="hud-top-left">
+          <div class="glass hud-stat">
+            <span class="hud-stat-label">Pos</span>
+            <span id="hud-pos" class="hud-stat-val mono">1st / 1</span>
+          </div>
+          <div class="glass hud-stat">
+            <span class="hud-stat-label">Lap</span>
+            <span id="hud-lap" class="hud-stat-val mono">1 / 3</span>
+            <div id="hud-sectors" class="sector-dots">
+              <span class="sector-dot"></span>
+              <span class="sector-dot"></span>
+              <span class="sector-dot"></span>
+              <span class="sector-dot"></span>
+              <span class="sector-dot"></span>
+              <span class="sector-dot"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hud-top-center">
+          <div class="glass hud-stat" style="align-items:center;min-width:128px;">
+            <span class="hud-stat-label">Lap Time</span>
+            <span id="hud-timer" class="hud-stat-val mono" style="font-size:18px;">00:00.00</span>
+            <span id="hud-best" class="mono" style="font-size:10px;color:#059669;font-weight:700;">BEST --:--.--</span>
+          </div>
+        </div>
+
+        <div class="hud-top-right">
+          <button id="btn-hud-camera" class="icon-btn" title="Switch Camera View (C)" aria-label="Switch Camera View">${this.cameraIconSvg()}</button>
+          <button id="btn-hud-respawn" class="icon-btn" title="Respawn at Last Checkpoint (R)" aria-label="Respawn">${this.respawnIconSvg()}</button>
+          ${this.muteButtonHtml()}
+          <button id="btn-hud-exit" class="icon-btn" title="Return to Lobby" aria-label="Return to Lobby">✕</button>
+        </div>
+      </div>
+
+      <div class="countdown-center">
+        <div id="hud-countdown" style="display:none;flex-direction:column;align-items:center;gap:8px;"></div>
+        <div id="hud-cam-toast" class="camera-toast glass-strong" style="display:none;"></div>
+        <div id="hud-flash" class="flash-pill glass-strong" style="display:none;"></div>
+      </div>
+
+      <div class="glass hud-speed-dock ${this.touchMode ? 'touch-centered' : ''}">
+        <div class="hud-cluster-row">
+          <div id="hud-gear-badge" class="gear-badge">
+            <span class="gear-tag">GEAR</span>
+            <span id="hud-gear-num" class="gear-num mono">1</span>
+          </div>
+          <div style="display:flex;align-items:baseline;gap:6px;min-width:110px;justify-content:center;">
+            <span id="hud-speed" class="speed-num mono">0</span>
+            <span class="speed-unit">km/h</span>
+          </div>
+        </div>
+        <div class="rpm-row">
+          <div class="rpm-bar"><div id="hud-rpm" class="rpm-fill" style="width:15%"></div></div>
+          <span id="hud-rpm-text" class="rpm-readout mono">2.5k</span>
+        </div>
+        <span id="hud-drift" class="badge badge-gold" style="margin-top:4px;opacity:0;transition:opacity 0.1s;">DRIFT</span>
+      </div>
+
+      ${
+        this.touchMode
+          ? `
+        <div class="touch-controls">
+          <div class="touch-left">
+            <button id="tc-left" class="touch-btn" aria-label="Steer Left">
+              <span style="font-size:22px;">◀</span>
+              <span style="font-size:10px;">LEFT</span>
+            </button>
+            <button id="tc-right" class="touch-btn" aria-label="Steer Right">
+              <span style="font-size:22px;">▶</span>
+              <span style="font-size:10px;">RIGHT</span>
+            </button>
+          </div>
+          <div class="touch-right">
+            <button id="tc-respawn" class="touch-btn respawn" aria-label="Respawn">
+              <span style="font-size:18px;">↺</span>
+            </button>
+            <button id="tc-brake" class="touch-btn brake" aria-label="Brake or Drift">
+              <span style="font-size:13px;">DRIFT</span>
+              <span style="font-size:10px;opacity:0.8;">BRAKE</span>
+            </button>
+            <button id="tc-gas" class="touch-btn gas" aria-label="Throttle">
+              <span style="font-size:15px;">GAS</span>
+            </button>
+          </div>
+        </div>
+      `
+          : `
+        <div class="glass desktop-hint">
+          <strong>WASD / Arrows</strong> Drive · <strong>Space</strong> Drift · <strong>C</strong> Camera · <strong>R</strong> Respawn
+        </div>
+      `
+      }
+    `;
+
+    this.hudEls = {
+      pos: this.stageContainer.querySelector<HTMLElement>('#hud-pos'),
+      lap: this.stageContainer.querySelector<HTMLElement>('#hud-lap'),
+      sectors: this.stageContainer.querySelector<HTMLElement>('#hud-sectors'),
+      timer: this.stageContainer.querySelector<HTMLElement>('#hud-timer'),
+      bestLap: this.stageContainer.querySelector<HTMLElement>('#hud-best'),
+      speed: this.stageContainer.querySelector<HTMLElement>('#hud-speed'),
+      gearBadge: this.stageContainer.querySelector<HTMLElement>('#hud-gear-badge'),
+      gearNum: this.stageContainer.querySelector<HTMLElement>('#hud-gear-num'),
+      rpmFill: this.stageContainer.querySelector<HTMLElement>('#hud-rpm'),
+      rpmText: this.stageContainer.querySelector<HTMLElement>('#hud-rpm-text'),
+      driftBadge: this.stageContainer.querySelector<HTMLElement>('#hud-drift'),
+      countdownBox: this.stageContainer.querySelector<HTMLElement>('#hud-countdown'),
+      flashBox: this.stageContainer.querySelector<HTMLElement>('#hud-flash'),
+      camToast: this.stageContainer.querySelector<HTMLElement>('#hud-cam-toast'),
+    };
+
+    this.bindMuteButton();
+    this.stageContainer.querySelector('#btn-hud-camera')?.addEventListener('click', () => {
+      this.actions.onCycleCamera();
+    });
+    this.stageContainer.querySelector('#btn-hud-respawn')?.addEventListener('click', () => {
+      this.actions.onRespawn();
+    });
+    this.stageContainer.querySelector('#btn-hud-exit')?.addEventListener('click', () => {
+      this.actions.onReturnLobby();
+    });
+
+    if (this.touchMode) {
+      const bindHold = (id: string, control: 'left' | 'right' | 'gas' | 'brake') => {
+        const el = this.stageContainer.querySelector(`#${id}`);
+        if (!el) return;
+        const down = (e: Event) => {
+          e.preventDefault();
+          el.classList.add('pressed');
+          this.actions.onTouchInput(control, true);
+        };
+        const up = (e: Event) => {
+          e.preventDefault();
+          el.classList.remove('pressed');
+          this.actions.onTouchInput(control, false);
+        };
+        el.addEventListener('pointerdown', down);
+        el.addEventListener('pointerup', up);
+        el.addEventListener('pointercancel', up);
+        el.addEventListener('pointerleave', up);
+      };
+      bindHold('tc-left', 'left');
+      bindHold('tc-right', 'right');
+      bindHold('tc-gas', 'gas');
+      bindHold('tc-brake', 'brake');
+
+      const tcResp = this.stageContainer.querySelector('#tc-respawn');
+      tcResp?.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        this.actions.onRespawn();
+      });
+    }
+  }
+
+  private renderPodium(): void {
+    const myRes = this.roomResults.find((r) => r.isLocal);
+    const me = this.players.find((p) => p.id === this.localId);
+    const isHost = this.isSolo || (me?.isHost ?? true);
+
+    this.stageContainer.innerHTML = `
+      <div class="podium-wrap">
+        <div class="glass-strong podium-modal">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+            <div>
+              <div class="brand-pill">Checkered Flag · 3 Laps Complete</div>
+              <h1 style="font-size:24px;font-weight:900;margin-top:6px;">
+                ${myRes ? `Finished ${ordinal(myRes.position)} · +${myRes.points} Championship Pts` : 'Race Finished'}
+              </h1>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              ${this.muteButtonHtml()}
+            </div>
+          </div>
+
+          <div class="podium-grid">
+            <div class="panel-section">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <h3 style="font-size:15px;font-weight:800;">Room Podium (${escapeHtml(this.roomCode)})</h3>
+                <span style="font-size:11px;color:#64748b;font-weight:700;">1st 25 · 2nd 18 · 3rd 15 · +5 FL</span>
+              </div>
+              <table class="lb-table">
+                <thead>
+                  <tr>
+                    <th>Pos</th>
+                    <th>Driver</th>
+                    <th>Total</th>
+                    <th>Best Lap</th>
+                    <th>Pts</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${this.roomResults
+                    .map(
+                      (r) => `
+                    <tr class="${r.isLocal ? 'lb-row-me' : ''}">
+                      <td class="mono" style="font-weight:900;">${ordinal(r.position)}</td>
+                      <td>
+                        <span style="display:inline-flex;align-items:center;gap:6px;">
+                          <span class="player-dot" style="background:${escapeHtml(r.color)}"></span>
+                          <span>${escapeHtml(r.name)}</span>
+                          ${r.gotFastestLap ? '<span class="badge badge-green">FL +5</span>' : ''}
+                        </span>
+                      </td>
+                      <td class="mono">${r.finished ? formatTimeMs(r.totalTimeMs) : 'Racing'}</td>
+                      <td class="mono">${formatTimeMs(r.bestLapMs)}</td>
+                      <td class="mono" style="color:#0e5fd8;font-weight:900;">+${r.points}</td>
+                    </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+
+            <div class="panel-section">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <h3 style="font-size:15px;font-weight:800;">All-Time Leaderboard</h3>
+                  <span id="lb-source" style="font-size:11px;color:#64748b;font-weight:600;">Loading...</span>
+                </div>
+                <div class="tabs">
+                  <button id="tab-points" class="tab-btn ${this.lbTab === 'points' ? 'active' : ''}">Top Points</button>
+                  <button id="tab-fastest" class="tab-btn ${this.lbTab === 'fastest_lap' ? 'active' : ''}">Fastest Lap</button>
+                </div>
+              </div>
+              <table class="lb-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Driver</th>
+                    <th>Points</th>
+                    <th>Best Lap</th>
+                  </tr>
+                </thead>
+                <tbody id="lb-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;">
+            <button id="btn-podium-lobby" class="btn btn-secondary">Return to Lobby</button>
+            ${
+              isHost
+                ? `<button id="btn-podium-rematch" class="btn btn-primary">Tune &amp; Race Again →</button>`
+                : `<button class="btn btn-secondary" disabled>Waiting for Host...</button>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bindMuteButton();
+    this.renderLeaderboardBody();
+
+    this.stageContainer.querySelector('#tab-points')?.addEventListener('click', () => {
+      this.lbTab = 'points';
+      this.renderPodium();
+      void this.refreshLeaderboard();
+    });
+    this.stageContainer.querySelector('#tab-fastest')?.addEventListener('click', () => {
+      this.lbTab = 'fastest_lap';
+      this.renderPodium();
+      void this.refreshLeaderboard();
+    });
+    this.stageContainer.querySelector('#btn-podium-lobby')?.addEventListener('click', () => {
+      this.actions.onReturnLobby();
+    });
+    this.stageContainer.querySelector('#btn-podium-rematch')?.addEventListener('click', () => {
+      this.actions.onRematchGarage();
+    });
+  }
+}

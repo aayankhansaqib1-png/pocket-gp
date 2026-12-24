@@ -1,0 +1,295 @@
+import * as THREE from 'three';
+import type { DerivedPhysicsStats } from '../types';
+
+const FRONT_WHEEL_RADIUS = 0.165;
+const REAR_WHEEL_RADIUS = 0.185;
+const MAX_HEAD_YAW_RAD = THREE.MathUtils.degToRad(24);  // 24 deg look into apex
+const MAX_HEAD_ROLL_RAD = THREE.MathUtils.degToRad(5.5); // 5.5 deg subtle helmet lean
+
+/**
+ * Wraps a cloned kart.glb instance with animation handles for:
+ * - chassis ride height (moves parented driver_body + driver_head automatically!)
+ * - rear_wing pitch (X-axis)
+ * - steering_wheel column rotation
+ * - wheel_FL, wheel_FR (steer + spin) and wheel_RL, wheel_RR (spin)
+ * - driver_head smooth apex look (yaw) + subtle corner lean (roll)
+ * - dynamic paintable bodywork + matching helmet stripe material cloning
+ */
+export class KartRig {
+  public readonly root: THREE.Group;
+  public readonly bodyTiltGroup: THREE.Group;
+
+  private chassis: THREE.Object3D | null = null;
+  private rearWing: THREE.Object3D | null = null;
+  private steeringWheel: THREE.Object3D | null = null;
+  private driverHead: THREE.Object3D | null = null;
+  private steerPivotFL: THREE.Group | null = null;
+  private steerPivotFR: THREE.Group | null = null;
+  private wheelFL: THREE.Object3D | null = null;
+  private wheelFR: THREE.Object3D | null = null;
+  private wheelRL: THREE.Object3D | null = null;
+  private wheelRR: THREE.Object3D | null = null;
+
+  private paintMaterials: THREE.MeshStandardMaterial[] = [];
+  private chassisBaseY = 0.34;
+  private rearWingBaseY = 0.44;
+  private steeringBaseX = -0.488692; // -28 deg in radians
+
+  private wheelSpinFront = 0;
+  private wheelSpinRear = 0;
+  private headYaw = 0;
+  private headRoll = 0;
+  private nameplate: THREE.Sprite | null = null;
+  private currentName = '';
+
+  constructor(template: THREE.Group, colorHex: string, isRemote = false) {
+    this.root = new THREE.Group();
+    this.bodyTiltGroup = new THREE.Group();
+    this.root.add(this.bodyTiltGroup);
+
+    const model = template.clone(true);
+
+    // Clone both Bodywork_Paint AND Helmet_Accent per kart so kart body + helmet stripe match!
+    model.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        mesh.castShadow = !isRemote;
+        mesh.receiveShadow = true;
+
+        const cloneMat = (m: THREE.Material): THREE.Material => {
+          const mat = m as THREE.MeshStandardMaterial;
+          if (
+            mat.name === 'Bodywork_Paint' ||
+            mat.name.startsWith('Bodywork_Paint') ||
+            mat.name === 'Helmet_Accent' ||
+            mat.name.startsWith('Helmet_Accent')
+          ) {
+            const c = mat.clone();
+            this.paintMaterials.push(c);
+            return c;
+          }
+          return mat;
+        };
+
+        if (Array.isArray(mesh.material)) {
+          mesh.material = mesh.material.map(cloneMat);
+        } else if (mesh.material) {
+          mesh.material = cloneMat(mesh.material);
+        }
+      }
+    });
+
+    this.bodyTiltGroup.add(model);
+
+    // Locate exact named animated nodes from kart.glb
+    this.chassis = model.getObjectByName('chassis') ?? null;
+    this.rearWing = model.getObjectByName('rear_wing') ?? null;
+    this.steeringWheel = model.getObjectByName('steering_wheel') ?? null;
+    this.driverHead = model.getObjectByName('driver_head') ?? null;
+    this.wheelFL = model.getObjectByName('wheel_FL') ?? null;
+    this.wheelFR = model.getObjectByName('wheel_FR') ?? null;
+    this.wheelRL = model.getObjectByName('wheel_RL') ?? null;
+    this.wheelRR = model.getObjectByName('wheel_RR') ?? null;
+
+    if (this.chassis) {
+      this.chassisBaseY = this.chassis.position.y;
+    }
+    if (this.rearWing) {
+      this.rearWingBaseY = this.rearWing.position.y;
+    }
+    if (this.steeringWheel) {
+      const euler = new THREE.Euler().setFromQuaternion(this.steeringWheel.quaternion, 'XYZ');
+      this.steeringBaseX = euler.x;
+      this.steeringWheel.rotation.order = 'XYZ';
+    }
+    if (this.driverHead) {
+      this.driverHead.rotation.order = 'YXZ';
+    }
+
+    // Wrap front wheels in Y-axis steering pivots at their exact hub positions
+    this.steerPivotFL = this.wrapWheelInSteerPivot(this.wheelFL);
+    this.steerPivotFR = this.wrapWheelInSteerPivot(this.wheelFR);
+
+    this.setColor(colorHex);
+  }
+
+  private wrapWheelInSteerPivot(wheel: THREE.Object3D | null): THREE.Group | null {
+    if (!wheel || !wheel.parent) return null;
+    const parent = wheel.parent;
+    const pivot = new THREE.Group();
+    pivot.name = `${wheel.name}_steerPivot`;
+    pivot.position.copy(wheel.position);
+    parent.add(pivot);
+    wheel.position.set(0, 0, 0);
+    pivot.add(wheel);
+    return pivot;
+  }
+
+  public setColor(hex: string): void {
+    const col = new THREE.Color(hex);
+    for (const mat of this.paintMaterials) {
+      mat.color.copy(col);
+    }
+  }
+
+  /**
+   * Toggle local driver helmet visibility (hidden ONLY in FPP Helmet Cam to avoid clipping).
+   */
+  public setDriverHeadVisible(visible: boolean): void {
+    if (this.driverHead) {
+      this.driverHead.visible = visible;
+    }
+  }
+
+  /**
+   * Convert a point in chassis local space (which moves with Ride Height & kerb jolts)
+   * into world coordinates for exact FPP Helmet Cam & T-Cam mounting.
+   */
+  public getChassisLocalPointWorld(localPoint: THREE.Vector3, out: THREE.Vector3): THREE.Vector3 {
+    this.root.updateMatrixWorld(true);
+    out.copy(localPoint);
+    if (this.chassis) {
+      this.chassis.localToWorld(out);
+    } else {
+      this.root.localToWorld(out);
+    }
+    return out;
+  }
+
+  /**
+   * Apply Ride Height (chassis Y — automatically carries parented driver_body & driver_head!),
+   * Rear Wing pitch (X-axis), and dynamic weight-transfer suspension pitch (nose dive/squat) + body roll!
+   */
+  public applyTuningVisuals(
+    stats: DerivedPhysicsStats,
+    joltY = 0,
+    chassisPitchRad = 0,
+    chassisRollRad = 0
+  ): void {
+    this.applyRawTuningVisuals(
+      stats.chassisYOffset + joltY,
+      stats.rearWingPitchRad,
+      chassisPitchRad,
+      chassisRollRad
+    );
+  }
+
+  public applyRawTuningVisuals(
+    chassisYOffset: number,
+    rearWingPitchRad: number,
+    chassisPitchRad = 0,
+    chassisRollRad = 0
+  ): void {
+    if (this.chassis) {
+      this.chassis.position.y = this.chassisBaseY + chassisYOffset;
+      this.chassis.rotation.set(chassisPitchRad, 0, chassisRollRad, 'XYZ');
+    }
+    if (this.rearWing) {
+      // Follow chassis ride height & pitch squat/dive subtly while keeping wing aero angle crisp
+      const wingPitchY = -Math.sin(chassisPitchRad) * 0.88;
+      this.rearWing.position.y = this.rearWingBaseY + chassisYOffset + wingPitchY;
+      this.rearWing.rotation.set(rearWingPitchRad + chassisPitchRad, 0, chassisRollRad, 'XYZ');
+    }
+    if (this.steeringWheel) {
+      const steerPitchY = Math.sin(chassisPitchRad) * 0.22;
+      this.steeringWheel.position.y = 0.48 + chassisYOffset + steerPitchY;
+    }
+  }
+
+  /**
+   * Spin all 4 wheels, steer front wheels & steering wheel, and smoothly animate driver_head
+   * yaw (up to ~24 deg into turn) + subtle ~5.5 deg roll lean into corners.
+   */
+  public updateKinematics(forwardSpeedMs: number, steerRad: number, dt: number): void {
+    // Forward is -Z, so rolling forward rotates wheels negatively around local +X
+    this.wheelSpinFront -= (forwardSpeedMs * dt) / FRONT_WHEEL_RADIUS;
+    this.wheelSpinRear -= (forwardSpeedMs * dt) / REAR_WHEEL_RADIUS;
+
+    if (this.steerPivotFL) this.steerPivotFL.rotation.y = steerRad;
+    if (this.steerPivotFR) this.steerPivotFR.rotation.y = steerRad;
+
+    if (this.wheelFL) this.wheelFL.rotation.x = this.wheelSpinFront;
+    if (this.wheelFR) this.wheelFR.rotation.x = this.wheelSpinFront;
+    if (this.wheelRL) this.wheelRL.rotation.x = this.wheelSpinRear;
+    if (this.wheelRR) this.wheelRR.rotation.x = this.wheelSpinRear;
+
+    if (this.steeringWheel) {
+      this.steeringWheel.rotation.set(this.steeringBaseX, 0, steerRad * 2.1, 'XYZ');
+    }
+
+    if (this.driverHead) {
+      // Normalize steerRad (max ~0.44 rad) into [-1, 1] turn intent
+      const turnNorm = THREE.MathUtils.clamp(steerRad / 0.36, -1, 1);
+      const targetYaw = turnNorm * MAX_HEAD_YAW_RAD;
+      // Positive rotation.z tilts local +Y toward -X (leaning helmet inward on left turns!)
+      const targetRoll = turnNorm * MAX_HEAD_ROLL_RAD;
+
+      const smooth = 1 - Math.exp(-10.5 * dt);
+      this.headYaw += (targetYaw - this.headYaw) * smooth;
+      this.headRoll += (targetRoll - this.headRoll) * smooth;
+
+      this.driverHead.rotation.set(0, this.headYaw, this.headRoll, 'YXZ');
+    }
+  }
+
+  public setNameplate(name: string, accentHex: string): void {
+    const clean = name.trim().slice(0, 18) || 'Driver';
+    if (this.nameplate && this.currentName === clean) return;
+    this.currentName = clean;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, 256, 64);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.16)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(12, 10, 232, 44, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = accentHex;
+    ctx.beginPath();
+    ctx.arc(36, 32, 9, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '700 22px Inter, system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(clean, 56, 33, 178);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+
+    if (!this.nameplate) {
+      const mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: true,
+        depthWrite: false,
+      });
+      this.nameplate = new THREE.Sprite(mat);
+      this.nameplate.position.set(0, 1.62, 0);
+      this.nameplate.scale.set(2.3, 0.58, 1);
+      this.root.add(this.nameplate);
+    } else {
+      const mat = this.nameplate.material as THREE.SpriteMaterial;
+      mat.map?.dispose();
+      mat.map = tex;
+      mat.needsUpdate = true;
+    }
+  }
+
+  public dispose(): void {
+    for (const m of this.paintMaterials) m.dispose();
+    if (this.nameplate) {
+      const mat = this.nameplate.material as THREE.SpriteMaterial;
+      mat.map?.dispose();
+      mat.dispose();
+    }
+  }
+}
