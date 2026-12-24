@@ -24,8 +24,10 @@ export interface LoadedGameAssets {
   roadCollider: THREE.Mesh;
   wallCollider: THREE.Mesh;
   kerbZones: THREE.Mesh | null;
-  /** All visual red-and-white corner kerbs across the circuit (for rumble, shake & haptics) */
-  allKerbsMesh: THREE.Mesh | null;
+  /** All red-and-white kerb meshes extracted from track_visual.glb (both red & white primitives) */
+  kerbMeshes: THREE.Mesh[];
+  /** Visual track road/kerb meshes for raised-lip height-step comparison against road_collider */
+  visualSurfaceMeshes: THREE.Mesh[];
   roadNormalMatrix: THREE.Matrix3;
   wallNormalMatrix: THREE.Matrix3;
   startFinish: TrackMarker;
@@ -119,29 +121,101 @@ export async function loadAllAssets(
   colliderScene.scale.set(TRACK_SCALE.x, TRACK_SCALE.y, TRACK_SCALE.z);
   colliderScene.updateMatrixWorld(true);
 
-  // Configure crisp mobile-friendly shadows on visual track and locate red-and-white kerb mesh
-  let allKerbsMesh: THREE.Mesh | null = null;
-  trackVisual.traverse((child) => {
-    if ((child as THREE.Mesh).isMesh) {
-      const mesh = child as THREE.Mesh;
-      const name = mesh.name.toLowerCase();
-      mesh.receiveShadow = true;
-      mesh.castShadow =
-        name.includes('main_structures') ||
-        name.includes('grandstands') ||
-        name.includes('tree') ||
-        name.includes('floodlight') ||
-        name.includes('tent') ||
-        name.includes('truck');
+  // Configure crisp mobile-friendly shadows and collect ALL red-and-white kerb meshes from track_visual.glb
+  const kerbMeshes: THREE.Mesh[] = [];
+  const visualSurfaceMeshes: THREE.Mesh[] = [];
+  const tmpBox = new THREE.Box3();
+  const tmpSize = new THREE.Vector3();
 
-      // Detect red-and-white kerb mesh by name or material name (Kerb_Red)
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      const hasKerbMat = mats.some((m) => m && /kerb|curb/i.test(m.name));
-      if (!allKerbsMesh && (name.includes('kerb') || name.includes('curb') || hasKerbMat)) {
-        allKerbsMesh = mesh;
-        mesh.geometry.computeBoundingBox();
-        mesh.geometry.computeBoundingSphere();
+  trackVisual.traverse((child) => {
+    if (!(child as THREE.Mesh).isMesh) return;
+    const mesh = child as THREE.Mesh;
+    const name = mesh.name.toLowerCase();
+    const parentName = (mesh.parent?.name ?? '').toLowerCase();
+
+    mesh.receiveShadow = true;
+    mesh.castShadow =
+      name.includes('main_structures') ||
+      name.includes('grandstands') ||
+      name.includes('tree') ||
+      name.includes('floodlight') ||
+      name.includes('tent') ||
+      name.includes('truck');
+
+    mesh.geometry.computeBoundingBox();
+    mesh.geometry.computeBoundingSphere();
+
+    // Exclude tall structures/walls/grandstands/trees/terrain from ground-level kerb detection
+    const isExcludedStructure =
+      name.includes('barrier') ||
+      parentName.includes('barrier') ||
+      name.includes('grandstand') ||
+      parentName.includes('grandstand') ||
+      name.includes('sign') ||
+      name.includes('main_structures') ||
+      parentName.includes('main_structures') ||
+      name.includes('tree') ||
+      name.includes('floodlight') ||
+      name.includes('tent') ||
+      name.includes('truck') ||
+      name.includes('terrain');
+
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const nameMatchesKerb =
+      /kerb|curb|rumble|stripe/i.test(name) ||
+      /kerb|curb|rumble|stripe/i.test(parentName) ||
+      mats.some((m) => m && /kerb|curb|rumble|stripe/i.test(m.name));
+
+    let colorMatchesKerb = false;
+    if (!isExcludedStructure && !nameMatchesKerb) {
+      tmpBox.setFromObject(mesh);
+      tmpBox.getSize(tmpSize);
+      // Ground-level track piece (including Turn 6 +7.2m crest elevation, excluding tall vertical walls/buildings)
+      const isGroundLevel = tmpBox.min.y > -2.5 && tmpBox.max.y < 10.5 && tmpSize.y < 8.5;
+      if (isGroundLevel) {
+        // Check material red / bright white colors
+        for (const m of mats) {
+          const std = m as THREE.MeshStandardMaterial | undefined;
+          if (std && std.color) {
+            const { r, g, b } = std.color;
+            const isRed = r > 0.5 && g < 0.35 && b < 0.35;
+            const isBrightWhite = r > 0.8 && g > 0.8 && b > 0.8 && !name.includes('road');
+            if (isRed || isBrightWhite) {
+              colorMatchesKerb = true;
+              break;
+            }
+          }
+        }
+        // Check vertex colors for red/white stripes
+        const colorAttr = mesh.geometry.getAttribute('color');
+        if (!colorMatchesKerb && colorAttr && colorAttr.count > 0) {
+          let sawRed = false;
+          let sawWhite = false;
+          const step = Math.max(1, Math.floor(colorAttr.count / 120));
+          for (let i = 0; i < colorAttr.count; i += step) {
+            const r = colorAttr.getX(i);
+            const g = colorAttr.getY(i);
+            const b = colorAttr.getZ(i);
+            if (r > 0.5 && g < 0.35 && b < 0.35) sawRed = true;
+            if (r > 0.8 && g > 0.8 && b > 0.8) sawWhite = true;
+            if (sawRed && sawWhite) {
+              colorMatchesKerb = true;
+              break;
+            }
+          }
+        }
       }
+    }
+
+    if (nameMatchesKerb || colorMatchesKerb) {
+      // Ensure DoubleSide raycasting never misses thin kerb tops
+      for (const m of mats) {
+        if (m) m.side = THREE.DoubleSide;
+      }
+      kerbMeshes.push(mesh);
+      visualSurfaceMeshes.push(mesh);
+    } else if (name.includes('track_road') || parentName.includes('track_road')) {
+      visualSurfaceMeshes.push(mesh);
     }
   });
 
@@ -203,7 +277,8 @@ export async function loadAllAssets(
     roadCollider,
     wallCollider,
     kerbZones,
-    allKerbsMesh,
+    kerbMeshes,
+    visualSurfaceMeshes,
     roadNormalMatrix,
     wallNormalMatrix,
     startFinish,

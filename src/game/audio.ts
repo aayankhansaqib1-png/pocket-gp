@@ -39,11 +39,11 @@ export class SoundEngine {
   private scrubFilter: BiquadFilterNode | null = null;
   private scrubGain: GainNode | null = null;
 
-  // Rhythmic kerb thump nodes (70 Hz - 110 Hz)
-  private kerbOsc: OscillatorNode | null = null;
-  private kerbLfo: OscillatorNode | null = null;
-  private kerbLfoDepth: GainNode | null = null;
-  private kerbBaseGain: GainNode | null = null;
+  // Dedicated Serrated Kerb Rumble Generator (*brrrrrt* — essential tactile cue on iPhone & desktop)
+  private kerbOscTri: OscillatorNode | null = null;
+  private kerbOscSaw: OscillatorNode | null = null;
+  private kerbNoiseFilter: BiquadFilterNode | null = null;
+  private kerbPulseLfo: OscillatorNode | null = null;
   private kerbOutGain: GainNode | null = null;
 
   // Shift & lift-off burble state driven 1-to-1 by the 5-speed physics gearbox
@@ -199,38 +199,79 @@ export class SoundEngine {
     this.scrubGain.connect(this.compressor);
     noiseSrc.start(now);
 
-    // 3. Rhythmic Kerb Thump (70 Hz - 110 Hz pulsed at speed-dependent kerb cadence)
-    this.kerbOsc = this.ctx.createOscillator();
-    this.kerbOsc.type = 'triangle';
-    this.kerbOsc.frequency.setValueAtTime(84, now);
+    // 3. Dedicated Serrated Kerb Rumble Generator (*brrrrrt*):
+    //    Low-passed 110 Hz triangle + sawtooth thump + short filtered noise burst,
+    //    amplitude-modulated by a speed-synced square pulse wave (18 Hz @ 20 km/h -> 52 Hz @ 120 km/h)!
+    const kerbSourceMix = this.ctx.createGain();
+    kerbSourceMix.gain.setValueAtTime(1.0, now);
+
+    this.kerbOscTri = this.ctx.createOscillator();
+    this.kerbOscTri.type = 'triangle';
+    this.kerbOscTri.frequency.setValueAtTime(110, now);
+
+    const triGain = this.ctx.createGain();
+    triGain.gain.setValueAtTime(0.68, now);
+
+    this.kerbOscSaw = this.ctx.createOscillator();
+    this.kerbOscSaw.type = 'sawtooth';
+    this.kerbOscSaw.frequency.setValueAtTime(110, now);
+
+    const sawKerbGain = this.ctx.createGain();
+    sawKerbGain.gain.setValueAtTime(0.42, now);
 
     const kerbLP = this.ctx.createBiquadFilter();
     kerbLP.type = 'lowpass';
-    kerbLP.frequency.setValueAtTime(185, now);
+    kerbLP.frequency.setValueAtTime(240, now);
+    kerbLP.Q.setValueAtTime(2.2, now);
 
-    this.kerbBaseGain = this.ctx.createGain();
-    this.kerbBaseGain.gain.setValueAtTime(0.55, now);
+    // Short filtered noise burst layer for crisp serrated rubber slap on every stripe
+    const kerbNoiseSrc = this.ctx.createBufferSource();
+    kerbNoiseSrc.buffer = noiseBuf;
+    kerbNoiseSrc.loop = true;
 
-    this.kerbLfo = this.ctx.createOscillator();
-    this.kerbLfo.type = 'sine';
-    this.kerbLfo.frequency.setValueAtTime(18, now);
+    this.kerbNoiseFilter = this.ctx.createBiquadFilter();
+    this.kerbNoiseFilter.type = 'bandpass';
+    this.kerbNoiseFilter.frequency.setValueAtTime(340, now);
+    this.kerbNoiseFilter.Q.setValueAtTime(1.6, now);
 
-    this.kerbLfoDepth = this.ctx.createGain();
-    this.kerbLfoDepth.gain.setValueAtTime(0.45, now);
+    const kerbNoiseGain = this.ctx.createGain();
+    kerbNoiseGain.gain.setValueAtTime(0.55, now);
+
+    // Pulse-wave chopper gate (square LFO oscillates gate between ~0.08 and ~1.0 -> crisp *brrrrrt*!)
+    const kerbChopper = this.ctx.createGain();
+    kerbChopper.gain.setValueAtTime(0.54, now);
+
+    this.kerbPulseLfo = this.ctx.createOscillator();
+    this.kerbPulseLfo.type = 'square';
+    this.kerbPulseLfo.frequency.setValueAtTime(22, now);
+
+    const pulseDepth = this.ctx.createGain();
+    pulseDepth.gain.setValueAtTime(0.46, now);
 
     this.kerbOutGain = this.ctx.createGain();
     this.kerbOutGain.gain.setValueAtTime(0, now);
 
-    this.kerbLfo.connect(this.kerbLfoDepth);
-    this.kerbLfoDepth.connect(this.kerbBaseGain.gain);
+    this.kerbOscTri.connect(triGain);
+    this.kerbOscSaw.connect(sawKerbGain);
+    triGain.connect(kerbLP);
+    sawKerbGain.connect(kerbLP);
+    kerbLP.connect(kerbSourceMix);
 
-    this.kerbOsc.connect(kerbLP);
-    kerbLP.connect(this.kerbBaseGain);
-    this.kerbBaseGain.connect(this.kerbOutGain);
+    kerbNoiseSrc.connect(this.kerbNoiseFilter);
+    this.kerbNoiseFilter.connect(kerbNoiseGain);
+    kerbNoiseGain.connect(kerbSourceMix);
+
+    this.kerbPulseLfo.connect(pulseDepth);
+    pulseDepth.connect(kerbChopper.gain);
+
+    kerbSourceMix.connect(kerbChopper);
+    kerbChopper.connect(this.kerbOutGain);
     this.kerbOutGain.connect(this.compressor);
 
-    this.kerbOsc.start(now);
-    this.kerbLfo.start(now);
+    this.kerbOscTri.start(now);
+    this.kerbOscSaw.start(now);
+    kerbNoiseSrc.start(now);
+    this.kerbPulseLfo.start(now);
 
     this.running = true;
   }
@@ -267,7 +308,8 @@ export class SoundEngine {
     throttle: number,
     slipIntensity: number,
     kerbIntensity: number,
-    bottomOut: boolean
+    bottomOut: boolean,
+    speedKmh = 0
   ): void {
     if (!this.ctx || !this.running) return;
     const now = this.ctx.currentTime;
@@ -325,16 +367,19 @@ export class SoundEngine {
     this.scrubFilter?.frequency.setTargetAtTime(scrubFreq, now, 0.05);
     this.scrubGain?.gain.setTargetAtTime(scrubVol, now, 0.05);
 
-    // Rhythmic kerb thump (70-110 Hz) over kerb_zones
+    // Serrated Kerb Rumble (*brrrrrt*): 110 Hz thump + filtered noise burst pulsed at 18 Hz (20 km/h) -> 52 Hz (120 km/h)
     if (kerbIntensity > 0.02) {
-      const thumpHz = bottomOut ? 105 : 74 + speedNorm * 32;
-      const cadenceHz = 14 + speedNorm * 16;
-      this.kerbOsc?.frequency.setTargetAtTime(thumpHz, now, 0.03);
-      this.kerbLfo?.frequency.setTargetAtTime(cadenceHz, now, 0.03);
-      const kerbVol = (bottomOut ? 0.55 : 0.34) * kerbIntensity;
-      this.kerbOutGain?.gain.setTargetAtTime(kerbVol, now, 0.025);
+      const kmhClamped = Math.max(10, Math.min(130, speedKmh || speedNorm * 125));
+      const pulseHz = 18 + Math.max(0, Math.min(1, (kmhClamped - 20) / 100)) * 34; // 18 Hz @ 20 km/h -> 52 Hz @ 120 km/h
+      const thumpHz = bottomOut ? 122 : 104 + speedNorm * 16; // ~110 Hz core thump
+      this.kerbOscTri?.frequency.setTargetAtTime(thumpHz, now, 0.02);
+      this.kerbOscSaw?.frequency.setTargetAtTime(thumpHz * 0.99, now, 0.02);
+      this.kerbNoiseFilter?.frequency.setTargetAtTime(bottomOut ? 520 : 280 + speedNorm * 220, now, 0.025);
+      this.kerbPulseLfo?.frequency.setTargetAtTime(pulseHz, now, 0.02);
+      const kerbVol = (bottomOut ? 0.85 : 0.62) * Math.max(0.45, kerbIntensity);
+      this.kerbOutGain?.gain.setTargetAtTime(kerbVol, now, 0.015);
     } else {
-      this.kerbOutGain?.gain.setTargetAtTime(0, now, 0.04);
+      this.kerbOutGain?.gain.setTargetAtTime(0, now, 0.035);
     }
   }
 

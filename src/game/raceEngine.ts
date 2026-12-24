@@ -785,7 +785,8 @@ export class RaceEngine {
       this.assets.roadCollider,
       this.assets.wallCollider,
       this.assets.kerbZones,
-      this.assets.allKerbsMesh,
+      this.assets.kerbMeshes,
+      this.assets.visualSurfaceMeshes,
       this.assets.roadNormalMatrix,
       this.assets.wallNormalMatrix,
       controlsLocked
@@ -803,7 +804,7 @@ export class RaceEngine {
     );
     this.localRig.updateKinematics(out.forwardSpeedMs, out.steerAngleRad, dt);
 
-    // Sync 5-speed gearbox shifts, engine RPM & full-circuit red-and-white kerb rumble into Web Audio!
+    // Sync 5-speed gearbox shifts, engine RPM & serrated *brrrrrt* kerb rumble (18-52 Hz) into Web Audio!
     if (out.shiftEvent) {
       this.sound.triggerShift(out.shiftEvent);
     }
@@ -813,20 +814,21 @@ export class RaceEngine {
       out.rpmRatio,
       controls.throttle,
       out.slipIntensity,
-      out.kerbRumbleIntensity,
-      out.isBottomingOut
+      out.isOnKerb ? out.kerbRumbleIntensity : 0,
+      out.isBottomingOut,
+      out.speedKmh
     );
     if (out.wallImpactStrength > 0.1) {
       this.sound.playWallBump(out.wallImpactStrength);
     }
 
-    // Throttled mobile haptic rumble pulses (25ms) when riding red-and-white kerbs > 15 km/h
-    if (out.kerbRumbleIntensity > 0.05 && nowMs - this.lastKerbVibrateMs > 95) {
+    // Android haptic kerb buzz ([45, 25] ms pattern every 85ms while on red-and-white kerbs)
+    if (out.isOnKerb && nowMs - this.lastKerbVibrateMs >= 85) {
       this.lastKerbVibrateMs = nowMs;
       try {
-        navigator.vibrate?.(25);
+        navigator.vibrate?.([45, 25]);
       } catch {
-        // Ignore on unsupported browsers
+        // Ignore on unsupported browsers (e.g. iOS Safari)
       }
     }
 
@@ -941,28 +943,31 @@ export class RaceEngine {
     const right = this.tmpRight.set(1, 0, 0).applyQuaternion(kartQuat);
     const up = this.tmpUp.set(0, 1, 0).applyQuaternion(kartQuat);
 
-    // Speed-scaled high-frequency camera shake while riding red-and-white kerbs (> 15 km/h)
-    const shakeAmp = kerbRumbleIntensity * (0.018 + speedNorm * 0.032);
-    const kerbShakeX = shakeAmp > 0 ? Math.sin(nowMs * 0.085) * shakeAmp : 0;
-    const kerbShakeY = shakeAmp > 0 ? Math.cos(nowMs * 0.112) * shakeAmp * 1.15 : 0;
+    // Unmistakable high-frequency kerb bounce (±0.035m) & camera roll jitter (±1.4 deg) across all 4 cameras!
+    const speedRatio = Math.max(0.35, speedNorm);
+    const kerbWave = kerbRumbleIntensity > 0 ? Math.sin(nowMs * 0.09 * speedRatio) : 0;
+    const kerbWaveRoll = kerbRumbleIntensity > 0 ? Math.sin(nowMs * 0.09 * speedRatio * 1.18 + 0.7) : 0;
+    const kerbBounceY = kerbWave * 0.035 * kerbRumbleIntensity;
+    const kerbShakeX = kerbWaveRoll * 0.018 * kerbRumbleIntensity;
+    const kerbRollRad = kerbWaveRoll * THREE.MathUtils.degToRad(1.4) * kerbRumbleIntensity;
 
     let targetFov = BASE_RACE_FOV + speedNorm * (MAX_RACE_FOV - BASE_RACE_FOV) + (driftBoostActive ? 2.5 : 0);
 
     if (this.cameraMode === 'fpp') {
-      // 3. FPP Helmet Cam: mounted right at driver's eye level inside cockpit (follows Ride Height & jolts!)
+      // 3. FPP Helmet Cam: mounted right at driver's eye level inside cockpit (follows Ride Height & kerb bounce!)
       const vib = speedNorm * speedNorm;
-      const vibX = Math.sin(nowMs * 0.055) * 0.0035 * vib + kerbShakeX * 0.45;
-      const vibY = Math.cos(nowMs * 0.078) * 0.004 * vib + kerbShakeY * 0.55;
+      const vibX = Math.sin(nowMs * 0.055) * 0.0035 * vib + kerbShakeX * 0.6;
+      const vibY = Math.cos(nowMs * 0.078) * 0.004 * vib + kerbBounceY * 0.85;
       this.tmpLocalMount.set(vibX, 0.425 + vibY, 0.085);
       this.localRig.getChassisLocalPointWorld(this.tmpLocalMount, this.camPos);
 
-      // Subtle head-look yaw (~7.5 deg into corners) and slight horizon roll (~3 deg + kerb buzz)
+      // Subtle head-look yaw (~7.5 deg into corners) and slight horizon roll (~3 deg + ±1.4 deg kerb rattle!)
       const turnNorm = THREE.MathUtils.clamp(steerRad / 0.36, -1, 1);
       const targetYaw = turnNorm * THREE.MathUtils.degToRad(7.5);
       const targetRoll =
         turnNorm * THREE.MathUtils.degToRad(3.0) +
         Math.sin(nowMs * 0.042) * 0.004 * vib +
-        Math.sin(nowMs * 0.095) * 0.016 * kerbRumbleIntensity;
+        kerbRollRad;
       const headSmooth = 1 - Math.exp(-10 * dt);
       this.fppLookYaw += (targetYaw - this.fppLookYaw) * headSmooth;
       this.fppHorizonRoll += (targetRoll - this.fppHorizonRoll) * headSmooth;
@@ -976,7 +981,7 @@ export class RaceEngine {
       targetFov = 70 + speedNorm * 8 + (driftBoostActive ? 2.5 : 0);
     } else if (this.cameraMode === 'tcam') {
       // 4. T-Cam (Roll-Hoop TV Pod): classic Formula broadcast view showing the turning helmet & full front end
-      this.tmpLocalMount.set(kerbShakeX * 0.5, 0.84 + kerbShakeY * 0.55, 1.05);
+      this.tmpLocalMount.set(kerbShakeX * 0.7, 0.84 + kerbBounceY * 0.9, 1.05);
       this.localRig.getChassisLocalPointWorld(this.tmpLocalMount, this.tmpVec2);
       this.camPos.lerp(this.tmpVec2, 1 - Math.exp(-24 * dt));
 
@@ -989,6 +994,7 @@ export class RaceEngine {
       this.camera.up.copy(up).lerp(new THREE.Vector3(0, 1, 0), 0.65).normalize();
       this.camera.position.copy(this.camPos);
       this.camera.lookAt(this.camLook);
+      if (kerbRollRad !== 0) this.camera.rotateZ(kerbRollRad);
       targetFov = 68 + speedNorm * 10 + (driftBoostActive ? 2.0 : 0);
     } else if (this.cameraMode === 'close') {
       // 2. Close Action Cam: lower, closer behind rear wing with wider FOV for visceral speed!
@@ -1018,8 +1024,9 @@ export class RaceEngine {
       this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-16.0 * dt));
 
       this.camera.up.set(0, 1, 0);
-      this.camera.position.copy(this.camPos).addScaledVector(right, kerbShakeX).addScaledVector(up, kerbShakeY);
+      this.camera.position.copy(this.camPos).addScaledVector(right, kerbShakeX).addScaledVector(up, kerbBounceY);
       this.camera.lookAt(this.camLook);
+      if (kerbRollRad !== 0) this.camera.rotateZ(kerbRollRad);
       targetFov = 68 + speedNorm * 12 + (driftBoostActive ? 3.0 : 0);
     } else {
       // 1. Chase Cam (Default): smooth dynamic third-person view behind kart with drift apex swing-out
@@ -1049,8 +1056,9 @@ export class RaceEngine {
       this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-13.5 * dt));
 
       this.camera.up.set(0, 1, 0);
-      this.camera.position.copy(this.camPos).addScaledVector(right, kerbShakeX * 1.15).addScaledVector(up, kerbShakeY * 1.15);
+      this.camera.position.copy(this.camPos).addScaledVector(right, kerbShakeX).addScaledVector(up, kerbBounceY);
       this.camera.lookAt(this.camLook);
+      if (kerbRollRad !== 0) this.camera.rotateZ(kerbRollRad);
     }
 
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {

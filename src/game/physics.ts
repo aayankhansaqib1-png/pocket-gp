@@ -21,12 +21,12 @@ export interface KartPhysicsOutput {
   chassisPitchRad: number;
   /** Outward lateral body roll + subtle kerb jitter */
   chassisRollRad: number;
-  /** Speed-scaled kerb rumble intensity (0..1) when driving over red-and-white kerbs > 15 km/h */
+  /** Speed-scaled kerb rumble intensity (0..1) when driving over red-and-white kerbs > 10 km/h */
   kerbRumbleIntensity: number;
   isDrifting: boolean;
   driftBoostActive: boolean;
   onKerbZone: boolean;
-  onAnyKerb: boolean;
+  isOnKerb: boolean;
   isBottomingOut: boolean;
   chassisJoltY: number;
   wallImpactStrength: number;
@@ -65,6 +65,9 @@ export class KartPhysics {
   private chassisPitchRad = 0;
   private chassisRollRad = 0;
   private lastGroundY = 0;
+  private kerbRayFrame = 0;
+  private cachedWheelOnKerb = false;
+  private cachedOnKerbZone = false;
 
   // Controlled Space-bar drift state
   private driftActive = false;
@@ -97,6 +100,9 @@ export class KartPhysics {
     this.smoothAy = 0;
     this.chassisPitchRad = 0;
     this.chassisRollRad = 0;
+    this.kerbRayFrame = 0;
+    this.cachedWheelOnKerb = false;
+    this.cachedOnKerbZone = false;
     this.driftActive = false;
     this.driftDir = 0;
     this.driftChargeSec = 0;
@@ -123,7 +129,8 @@ export class KartPhysics {
     roadCollider: THREE.Mesh,
     wallCollider: THREE.Mesh,
     kerbZones: THREE.Mesh | null,
-    allKerbsMesh: THREE.Mesh | null,
+    kerbMeshes: THREE.Mesh[],
+    visualSurfaceMeshes: THREE.Mesh[],
     roadNormalMatrix: THREE.Matrix3,
     wallNormalMatrix: THREE.Matrix3,
     controlsLocked: boolean
@@ -147,41 +154,72 @@ export class KartPhysics {
     const steerInput = controlsLocked ? 0 : input.steer;
     const driftHeld = !controlsLocked && input.drift;
 
-    // 1. Detect Turn 3-4 sausage kerb bottom-out (kerbZones) AND all red-and-white track kerbs (allKerbsMesh)
-    let onKerbZone = false;
-    let onAnyKerb = false;
+    // 1. Front-left & front-right wheel downward raycasts against track_visual kerbMeshes
+    //    + Turn 3-4 kerbZones + 1.5cm-12cm raised lip step check (every 2nd frame for 60 FPS mobile)
+    let onKerbZone = this.cachedOnKerbZone;
+    let wheelOnKerb = this.cachedWheelOnKerb;
+    this.kerbRayFrame = (this.kerbRayFrame + 1) & 1;
+
+    if (this.kerbRayFrame === 0) {
+      onKerbZone = false;
+      wheelOnKerb = false;
+
+      if (kerbZones) {
+        this.tmpOrigin.set(this.position.x, this.position.y + 1.8, this.position.z);
+        this.raycaster.set(this.tmpOrigin, DOWN);
+        this.raycaster.far = 3.2;
+        if (this.raycaster.intersectObject(kerbZones, false).length > 0) {
+          onKerbZone = true;
+          wheelOnKerb = true;
+        }
+      }
+
+      if (!wheelOnKerb && speedKmhNow > 8.0) {
+        // Exact front-left (-0.58, -0.68) and front-right (+0.58, -0.68) wheel world positions
+        // (along tmpFwd = -Z forward, front axle is +0.68m along tmpFwd)
+        const frontWheels: [number, number][] = [
+          [-0.58, 0.68],
+          [0.58, 0.68],
+        ];
+        this.raycaster.far = 2.6;
+
+        for (const [sideX, fwdZ] of frontWheels) {
+          const wx = this.position.x + this.tmpRight.x * sideX + this.tmpFwd.x * fwdZ;
+          const wz = this.position.z + this.tmpRight.z * sideX + this.tmpFwd.z * fwdZ;
+          this.tmpOrigin.set(wx, this.position.y + 1.35, wz);
+          this.raycaster.set(this.tmpOrigin, DOWN);
+
+          if (kerbMeshes.length > 0 && this.raycaster.intersectObjects(kerbMeshes, false).length > 0) {
+            wheelOnKerb = true;
+            break;
+          }
+
+          // Fallback: detect any 1.5cm–12cm raised kerb lip step between track_visual.glb & road_collider
+          if (visualSurfaceMeshes.length > 0) {
+            const visHits = this.raycaster.intersectObjects(visualSurfaceMeshes, false);
+            if (visHits.length > 0) {
+              const colHits = this.raycaster.intersectObject(roadCollider, false);
+              if (colHits.length > 0) {
+                const lipStep = visHits[0].point.y - colHits[0].point.y;
+                if (lipStep >= 0.015 && lipStep <= 0.12) {
+                  wheelOnKerb = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      this.cachedOnKerbZone = onKerbZone;
+      this.cachedWheelOnKerb = wheelOnKerb;
+    }
+
     let isBottomingOut = false;
     let chassisJoltY = 0;
     let kerbRollJitter = 0;
 
-    if (kerbZones) {
-      this.tmpOrigin.set(this.position.x, this.position.y + 1.8, this.position.z);
-      this.raycaster.set(this.tmpOrigin, DOWN);
-      this.raycaster.far = 3.2;
-      if (this.raycaster.intersectObject(kerbZones, false).length > 0) {
-        onKerbZone = true;
-        onAnyKerb = true;
-      }
-    }
-
-    // Check left and right tire tracks against visual red-and-white kerbs so even 2-wheels-on-kerb rumbles!
-    if (!onAnyKerb && allKerbsMesh && speedKmhNow > 12) {
-      this.raycaster.far = 3.0;
-      for (const side of [-0.56, 0.56]) {
-        this.tmpOrigin.set(
-          this.position.x + this.tmpRight.x * side,
-          this.position.y + 1.6,
-          this.position.z + this.tmpRight.z * side
-        );
-        this.raycaster.set(this.tmpOrigin, DOWN);
-        if (this.raycaster.intersectObject(allKerbsMesh, false).length > 0) {
-          onAnyKerb = true;
-          break;
-        }
-      }
-    }
-
-    if (onKerbZone && stats.bottomOutRisk > 0.05 && absSpeed > 5.0) {
+    if (onKerbZone && stats.bottomOutRisk > 0.05 && absSpeed > 4.5) {
       isBottomingOut = true;
       const scrub = 1.0 - (0.35 + stats.bottomOutRisk * 0.65) * safeDt * 1.3;
       vFwd *= Math.max(0.76, scrub);
@@ -355,19 +393,21 @@ export class KartPhysics {
       this.velocity.z = this.tmpFwd.z * vFwd + this.tmpRight.z * vLat;
     }
 
-    // 9. Kerb Vibration Intensity (> 15 km/h over red-and-white kerbs or sharp bump deltas)
+    // 9. Unmistakable Kerb Vibration (> 10 km/h whenever either front wheel hits a red-and-white kerb)
     const finalSpeedKmh = Math.abs(vFwd) * 3.6;
+    const isOnKerb = (wheelOnKerb || bumpDeltaY > 0.085) && finalSpeedKmh > 10.0;
     let kerbRumbleIntensity = 0;
-    if ((onAnyKerb || bumpDeltaY > 0.09) && finalSpeedKmh > 15.0) {
-      const kerbSpeedFactor = THREE.MathUtils.clamp((finalSpeedKmh - 15.0) / 85.0, 0.25, 1.0);
+    if (isOnKerb) {
+      const kerbSpeedFactor = THREE.MathUtils.clamp((finalSpeedKmh - 10.0) / 90.0, 0.35, 1.0);
       kerbRumbleIntensity = isBottomingOut ? 1.0 : kerbSpeedFactor;
-      const freq = isBottomingOut ? 58.0 : 34.0 + kerbSpeedFactor * 22.0;
+      const freq = isBottomingOut ? 68.0 : 42.0 + kerbSpeedFactor * 28.0;
       this.joltPhase += safeDt * freq;
+      // Crisp, visible chassis suspension chatter over kerb ridges!
       const amp = isBottomingOut
-        ? 0.032 + stats.bottomOutRisk * 0.042
-        : 0.010 + kerbSpeedFactor * 0.016;
-      chassisJoltY = Math.abs(Math.sin(this.joltPhase)) * amp;
-      kerbRollJitter = Math.sin(this.joltPhase * 0.7) * (isBottomingOut ? 0.035 : 0.016 * kerbSpeedFactor);
+        ? 0.036 + stats.bottomOutRisk * 0.044
+        : 0.018 + kerbSpeedFactor * 0.022;
+      chassisJoltY = Math.sin(this.joltPhase) * amp;
+      kerbRollJitter = Math.sin(this.joltPhase * 0.85) * (isBottomingOut ? 0.042 : 0.026 * kerbSpeedFactor);
     }
 
     // 10. Stronger, Authentic Weight-Transfer Suspension Pitch (Nose Dive / Squat) & Outward Body Roll
@@ -444,7 +484,7 @@ export class KartPhysics {
       isDrifting: this.driftActive || slipIntensity > 0.4,
       driftBoostActive: boostActive,
       onKerbZone,
-      onAnyKerb,
+      isOnKerb,
       isBottomingOut,
       chassisJoltY,
       wallImpactStrength,
