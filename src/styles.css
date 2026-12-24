@@ -708,6 +708,24 @@ input[type='range'].tactile-range::-moz-range-thumb {
   background: var(--gp-blue);
 }
 
+.hud-timer-val {
+  font-size: 18px;
+}
+
+.hud-best-val {
+  font-size: 10px;
+  color: #059669;
+  font-weight: 700;
+}
+
+.speed-readout-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 110px;
+  justify-content: center;
+}
+
 .hud-speed-dock {
   position: fixed;
   bottom: max(18px, env(safe-area-inset-bottom));
@@ -718,14 +736,6 @@ input[type='range'].tactile-range::-moz-range-thumb {
   flex-direction: column;
   align-items: center;
   min-width: 224px;
-}
-
-.hud-speed-dock.touch-centered {
-  right: auto;
-  left: 50%;
-  transform: translateX(-50%);
-  min-width: 196px;
-  padding: 8px 14px 9px;
 }
 
 .camera-toast {
@@ -895,7 +905,7 @@ input[type='range'].tactile-range::-moz-range-thumb {
   color: #ffffff;
 }
 
-/* Mobile Touch Controls (Landscape) */
+/* Mobile Touch Controls (Landscape) — sleek semi-transparent frosted glass */
 .touch-controls {
   position: fixed;
   inset: 0;
@@ -905,17 +915,17 @@ input[type='range'].tactile-range::-moz-range-thumb {
 
 .touch-left {
   position: fixed;
-  bottom: max(18px, env(safe-area-inset-bottom));
-  left: max(18px, env(safe-area-inset-left));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  left: max(14px, env(safe-area-inset-left));
   display: flex;
-  gap: 12px;
+  gap: 10px;
   pointer-events: auto;
 }
 
 .touch-right {
   position: fixed;
-  bottom: max(18px, env(safe-area-inset-bottom));
-  right: max(18px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  right: max(14px, env(safe-area-inset-right));
   display: flex;
   align-items: flex-end;
   gap: 10px;
@@ -923,62 +933,56 @@ input[type='range'].tactile-range::-moz-range-thumb {
 }
 
 .touch-btn {
-  width: 72px;
-  height: 72px;
-  border-radius: 18px;
+  width: 64px;
+  height: 58px;
+  border-radius: 16px;
   border: 1.5px solid rgba(15, 23, 42, 0.16);
-  background: rgba(255, 255, 255, 0.78);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(255, 255, 255, 0.68);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
   color: var(--ink);
   font-weight: 900;
-  font-size: 14px;
+  font-size: 13px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 2px;
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
   touch-action: none;
   user-select: none;
 }
 
 .touch-btn.pressed {
   transform: scale(0.93);
-  background: var(--gp-blue);
+  background: rgba(14, 95, 216, 0.9);
   color: #ffffff;
   border-color: var(--gp-blue);
 }
 
 .touch-btn.gas {
-  width: 78px;
-  height: 88px;
-  background: rgba(14, 95, 216, 0.86);
+  width: 72px;
+  height: 68px;
+  background: rgba(14, 95, 216, 0.74);
   color: #ffffff;
-  border-color: rgba(255, 255, 255, 0.35);
+  border-color: rgba(255, 255, 255, 0.42);
 }
 
 .touch-btn.gas.pressed {
-  background: #0945a1;
+  background: rgba(9, 69, 161, 0.94);
 }
 
 .touch-btn.brake {
-  width: 74px;
-  height: 70px;
-  background: rgba(255, 255, 255, 0.84);
+  width: 68px;
+  height: 58px;
+  background: rgba(255, 255, 255, 0.72);
   color: var(--danger);
+  border-color: rgba(220, 38, 38, 0.22);
 }
 
 .touch-btn.brake.pressed {
-  background: var(--danger);
+  background: rgba(220, 38, 38, 0.92);
   color: #ffffff;
-}
-
-.touch-btn.respawn {
-  width: 54px;
-  height: 54px;
-  border-radius: 14px;
-  font-size: 11px;
 }
 
 /* Desktop keybind hint */
@@ -1023,6 +1027,144 @@ input[type='range'].tactile-range::-moz-range-thumb {
   gap: 18px;
 }
 
+/* Mobile Landscape & Touch HUD — 100% clear center screen, <10% top bar */
+@media (max-width: 960px), (pointer: coarse) {
+  .top-bar {
+    top: max(6px, env(safe-area-inset-top));
+    left: max(10px, env(safe-area-inset-left));
+    right: max(10px, env(safe-area-inset-right));
+    gap: 6px;
+  }
+
+  .hud-top-left,
+  .hud-top-center,
+  .hud-top-right {
+    gap: 5px;
+  }
+
+  /* Slim ~34px horizontal frosted pills hugging the top edge */
+  .hud-stat {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    min-width: auto;
+    padding: 0 10px;
+    border-radius: 999px;
+  }
+
+  .hud-stat-label {
+    font-size: 9px;
+    letter-spacing: 0.05em;
+  }
+
+  .hud-stat-val,
+  .hud-timer-val {
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .hud-timer-pill {
+    min-width: auto !important;
+  }
+
+  .hud-best-val {
+    display: none;
+  }
+
+  .sector-dots {
+    margin-top: 0;
+    gap: 2.5px;
+  }
+
+  .sector-dot {
+    width: 6px;
+    height: 4px;
+  }
+
+  /* Compact 34px circular top-right icon buttons */
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .icon-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  /* Compact horizontal Speed + Gear + mini RPM strip tucked neatly ABOVE right-side pedals (center 100% clear!) */
+  .hud-speed-dock {
+    left: auto;
+    transform: none;
+    right: max(14px, env(safe-area-inset-right));
+    bottom: calc(max(12px, env(safe-area-inset-bottom)) + 76px);
+    min-width: 150px;
+    padding: 5px 10px 6px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.72);
+    gap: 4px;
+  }
+
+  .hud-cluster-row {
+    gap: 8px;
+    justify-content: space-between;
+  }
+
+  .gear-badge {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+  }
+
+  .gear-tag {
+    display: none;
+  }
+
+  .gear-num {
+    font-size: 14px;
+  }
+
+  .speed-readout-wrap {
+    min-width: auto;
+    gap: 3px;
+  }
+
+  .speed-num {
+    font-size: 20px;
+  }
+
+  .speed-unit {
+    font-size: 9px;
+  }
+
+  .rpm-row {
+    margin-top: 0;
+    gap: 5px;
+  }
+
+  .rpm-bar {
+    min-width: 96px;
+    height: 5px;
+  }
+
+  .rpm-readout {
+    display: none;
+  }
+
+  .hud-drift-tag {
+    display: none;
+  }
+
+  .countdown-center {
+    top: 18%;
+  }
+
+  .countdown-text {
+    font-size: 40px;
+  }
+}
+
 @media (max-width: 760px) {
   .podium-grid {
     grid-template-columns: 1fr;
@@ -1044,13 +1186,6 @@ input[type='range'].tactile-range::-moz-range-thumb {
     min-width: 260px;
     padding: 14px 14px 13px;
     gap: 8px;
-  }
-  .hud-speed-dock {
-    padding: 7px 14px 9px;
-    min-width: 170px;
-  }
-  .speed-num {
-    font-size: 28px;
   }
 }
 

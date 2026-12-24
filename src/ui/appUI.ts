@@ -131,6 +131,14 @@ export class AppUI {
     this.stageContainer.className = 'ui-stage';
     this.root.appendChild(this.stageContainer);
 
+    // Keep fullscreen button icon synced across rematches with a single listener
+    const syncFullscreenBtn = () => {
+      const btn = this.stageContainer.querySelector('#btn-hud-fullscreen');
+      if (btn) btn.innerHTML = this.fullscreenIconSvg(this.isFullscreenActive());
+    };
+    document.addEventListener('fullscreenchange', syncFullscreenBtn);
+    document.addEventListener('webkitfullscreenchange', syncFullscreenBtn);
+
     // Loading overlay
     this.loadingOverlay = document.createElement('div');
     this.loadingOverlay.className = 'loading-overlay';
@@ -417,6 +425,42 @@ export class AppUI {
 
   private respawnIconSvg(): string {
     return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path></svg>`;
+  }
+
+  private fullscreenIconSvg(active: boolean): string {
+    return active
+      ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3"></path><path d="M21 8h-3a2 2 0 0 1-2-2V3"></path><path d="M3 16h3a2 2 0 0 1 2 2v3"></path><path d="M16 21v-3a2 2 0 0 1 2-2h3"></path></svg>`
+      : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg>`;
+  }
+
+  private isFullscreenSupported(): boolean {
+    const doc = document as Document & { webkitFullscreenEnabled?: boolean };
+    const el = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+    return Boolean(
+      (doc.fullscreenEnabled || doc.webkitFullscreenEnabled) &&
+      (el.requestFullscreen || el.webkitRequestFullscreen)
+    );
+  }
+
+  private isFullscreenActive(): boolean {
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+  }
+
+  private async toggleFullscreen(): Promise<void> {
+    const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> | void };
+    const el = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+    try {
+      if (this.isFullscreenActive()) {
+        if (doc.exitFullscreen) await doc.exitFullscreen();
+        else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
+      } else {
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen gesture restrictions gracefully
+    }
   }
 
   private muteButtonHtml(): string {
@@ -795,16 +839,21 @@ export class AppUI {
         </div>
 
         <div class="hud-top-center">
-          <div class="glass hud-stat" style="align-items:center;min-width:128px;">
+          <div class="glass hud-stat hud-timer-pill" style="align-items:center;min-width:128px;">
             <span class="hud-stat-label">Lap Time</span>
-            <span id="hud-timer" class="hud-stat-val mono" style="font-size:18px;">00:00.00</span>
-            <span id="hud-best" class="mono" style="font-size:10px;color:#059669;font-weight:700;">BEST --:--.--</span>
+            <span id="hud-timer" class="hud-stat-val mono hud-timer-val">00:00.00</span>
+            <span id="hud-best" class="mono hud-best-val">BEST --:--.--</span>
           </div>
         </div>
 
         <div class="hud-top-right">
           <button id="btn-hud-camera" class="icon-btn" title="Switch Camera View (C)" aria-label="Switch Camera View">${this.cameraIconSvg()}</button>
           <button id="btn-hud-respawn" class="icon-btn" title="Respawn at Last Checkpoint (R)" aria-label="Respawn">${this.respawnIconSvg()}</button>
+          ${
+            this.isFullscreenSupported()
+              ? `<button id="btn-hud-fullscreen" class="icon-btn" title="Toggle Fullscreen" aria-label="Toggle Fullscreen">${this.fullscreenIconSvg(this.isFullscreenActive())}</button>`
+              : ''
+          }
           ${this.muteButtonHtml()}
           <button id="btn-hud-exit" class="icon-btn" title="Return to Lobby" aria-label="Return to Lobby">✕</button>
         </div>
@@ -816,13 +865,13 @@ export class AppUI {
         <div id="hud-flash" class="flash-pill glass-strong" style="display:none;"></div>
       </div>
 
-      <div class="glass hud-speed-dock ${this.touchMode ? 'touch-centered' : ''}">
+      <div class="glass hud-speed-dock">
         <div class="hud-cluster-row">
           <div id="hud-gear-badge" class="gear-badge">
             <span class="gear-tag">GEAR</span>
             <span id="hud-gear-num" class="gear-num mono">1</span>
           </div>
-          <div style="display:flex;align-items:baseline;gap:6px;min-width:110px;justify-content:center;">
+          <div class="speed-readout-wrap">
             <span id="hud-speed" class="speed-num mono">0</span>
             <span class="speed-unit">km/h</span>
           </div>
@@ -831,7 +880,7 @@ export class AppUI {
           <div class="rpm-bar"><div id="hud-rpm" class="rpm-fill" style="width:15%"></div></div>
           <span id="hud-rpm-text" class="rpm-readout mono">2.5k</span>
         </div>
-        <span id="hud-drift" class="badge badge-gold" style="margin-top:4px;opacity:0;transition:opacity 0.1s;">DRIFT</span>
+        <span id="hud-drift" class="badge badge-gold hud-drift-tag" style="margin-top:4px;opacity:0;transition:opacity 0.1s;">DRIFT</span>
       </div>
 
       ${
@@ -840,24 +889,21 @@ export class AppUI {
         <div class="touch-controls">
           <div class="touch-left">
             <button id="tc-left" class="touch-btn" aria-label="Steer Left">
-              <span style="font-size:22px;">◀</span>
-              <span style="font-size:10px;">LEFT</span>
+              <span style="font-size:20px;line-height:1;">◀</span>
+              <span style="font-size:9px;letter-spacing:0.06em;">LEFT</span>
             </button>
             <button id="tc-right" class="touch-btn" aria-label="Steer Right">
-              <span style="font-size:22px;">▶</span>
-              <span style="font-size:10px;">RIGHT</span>
+              <span style="font-size:20px;line-height:1;">▶</span>
+              <span style="font-size:9px;letter-spacing:0.06em;">RIGHT</span>
             </button>
           </div>
           <div class="touch-right">
-            <button id="tc-respawn" class="touch-btn respawn" aria-label="Respawn">
-              <span style="font-size:18px;">↺</span>
-            </button>
             <button id="tc-brake" class="touch-btn brake" aria-label="Brake or Drift">
-              <span style="font-size:13px;">DRIFT</span>
-              <span style="font-size:10px;opacity:0.8;">BRAKE</span>
+              <span style="font-size:12px;">DRIFT</span>
+              <span style="font-size:9px;opacity:0.8;">BRAKE</span>
             </button>
             <button id="tc-gas" class="touch-btn gas" aria-label="Throttle">
-              <span style="font-size:15px;">GAS</span>
+              <span style="font-size:14px;letter-spacing:0.04em;">GAS</span>
             </button>
           </div>
         </div>
@@ -894,6 +940,12 @@ export class AppUI {
     this.stageContainer.querySelector('#btn-hud-respawn')?.addEventListener('click', () => {
       this.actions.onRespawn();
     });
+    const fsBtn = this.stageContainer.querySelector('#btn-hud-fullscreen');
+    if (fsBtn) {
+      fsBtn.addEventListener('click', () => {
+        void this.toggleFullscreen();
+      });
+    }
     this.stageContainer.querySelector('#btn-hud-exit')?.addEventListener('click', () => {
       this.actions.onReturnLobby();
     });
@@ -921,12 +973,6 @@ export class AppUI {
       bindHold('tc-right', 'right');
       bindHold('tc-gas', 'gas');
       bindHold('tc-brake', 'brake');
-
-      const tcResp = this.stageContainer.querySelector('#tc-respawn');
-      tcResp?.addEventListener('pointerdown', (e) => {
-        e.preventDefault();
-        this.actions.onRespawn();
-      });
     }
   }
 
