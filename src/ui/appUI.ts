@@ -111,7 +111,7 @@ export class AppUI {
     this.joinCodeInput = initialJoinCode;
     this.touchMode = isTouchDevice();
 
-    // Persistent Portrait-to-Landscape Mobile Guard
+    // Persistent Portrait-to-Landscape Mobile Guard (CSS media query + live viewport ratio sync)
     const rotateOverlay = document.createElement('div');
     rotateOverlay.className = 'rotate-overlay';
     rotateOverlay.innerHTML = `
@@ -119,21 +119,30 @@ export class AppUI {
         <rect x="6" y="2" width="12" height="20" rx="2.5"></rect>
         <line x1="12" y1="18" x2="12.01" y2="18"></line>
       </svg>
-      <h2 style="font-size:20px;font-weight:900;">Rotate your phone to landscape</h2>
-      <p style="font-size:14px;color:#475569;max-width:290px;">
+      <h2 style="font-size:20px;font-weight:900;max-width:280px;line-height:1.25;">Rotate your phone to landscape to race</h2>
+      <p style="font-size:13.5px;color:#475569;max-width:290px;">
         Pocket GP uses wide landscape thumb controls for steering, gas, and drifting.
       </p>
     `;
     this.root.appendChild(rotateOverlay);
+
+    const syncOrientationGuard = () => {
+      const isCoarse = window.matchMedia('(pointer: coarse)').matches || this.touchMode;
+      const isPortrait = window.innerHeight > window.innerWidth;
+      rotateOverlay.classList.toggle('visible', isCoarse && isPortrait);
+    };
+    syncOrientationGuard();
+    window.addEventListener('resize', syncOrientationGuard);
+    window.addEventListener('orientationchange', syncOrientationGuard);
 
     // Stage container for active phase UI
     this.stageContainer = document.createElement('div');
     this.stageContainer.className = 'ui-stage';
     this.root.appendChild(this.stageContainer);
 
-    // Keep fullscreen button icon synced across rematches with a single listener
+    // Keep fullscreen button icon synced across screens with a single listener
     const syncFullscreenBtn = () => {
-      const btn = this.stageContainer.querySelector('#btn-hud-fullscreen');
+      const btn = this.stageContainer.querySelector('#btn-fullscreen');
       if (btn) btn.innerHTML = this.fullscreenIconSvg(this.isFullscreenActive());
     };
     document.addEventListener('fullscreenchange', syncFullscreenBtn);
@@ -463,6 +472,54 @@ export class AppUI {
     }
   }
 
+  /**
+   * Automatically requests fullscreen + landscape orientation lock on mobile touch devices
+   * inside user-gesture handlers. Fails silently on unsupported browsers (e.g. iOS Safari).
+   */
+  private async enterImmersiveMode(): Promise<void> {
+    const isCoarse = window.matchMedia('(pointer: coarse)').matches || this.touchMode;
+    if (!isCoarse) return;
+
+    const el = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+
+    try {
+      if (!this.isFullscreenActive()) {
+        if (el.requestFullscreen) {
+          await el.requestFullscreen();
+        } else if (el.webkitRequestFullscreen) {
+          await el.webkitRequestFullscreen();
+        }
+      }
+    } catch {
+      // Unsupported or blocked by browser policy — fail silently
+    }
+
+    try {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (orientation: string) => Promise<void>;
+      };
+      if (orientation && typeof orientation.lock === 'function') {
+        await orientation.lock('landscape');
+      }
+    } catch {
+      // Unsupported (e.g. iOS Safari / non-fullscreen) — fail silently
+    }
+  }
+
+  private fullscreenButtonHtml(): string {
+    if (!this.isFullscreenSupported()) return '';
+    return `<button id="btn-fullscreen" class="icon-btn" title="Toggle Fullscreen" aria-label="Toggle Fullscreen">${this.fullscreenIconSvg(this.isFullscreenActive())}</button>`;
+  }
+
+  private bindFullscreenButton(): void {
+    const btn = this.stageContainer.querySelector('#btn-fullscreen');
+    btn?.addEventListener('click', () => {
+      void this.toggleFullscreen();
+    });
+  }
+
   private muteButtonHtml(): string {
     return `<button id="btn-mute" class="icon-btn ${this.muted ? 'muted' : ''}" title="${this.muted ? 'Unmute Sound Effects' : 'Mute Sound Effects'}" aria-label="Toggle Sound Effects">${this.speakerIconSvg(this.muted)}</button>`;
   }
@@ -485,15 +542,18 @@ export class AppUI {
 
     this.stageContainer.innerHTML = `
       <div class="top-bar" style="justify-content:flex-end;">
-        <div>${this.muteButtonHtml()}</div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          ${this.fullscreenButtonHtml()}
+          ${this.muteButtonHtml()}
+        </div>
       </div>
 
       <div class="lobby-wrap">
         <div class="glass-strong lobby-card">
           <div class="livery-stripe"></div>
-          <div style="margin-top:2px;">
-            <div class="brand-pill">OPEN-WHEEL MULTIPLAYER SPRINT</div>
-            <h1 class="lobby-title" style="margin-top:8px;">POCKET GP</h1>
+          <div class="lobby-header" style="margin-top:2px;">
+            <div class="brand-pill lobby-eyebrow">OPEN-WHEEL MULTIPLAYER SPRINT</div>
+            <h1 class="lobby-title">POCKET GP</h1>
             <p class="lobby-sub">6-Sector Circuit · 3D Tuning Garage · 3-Lap Sprint</p>
           </div>
 
@@ -589,6 +649,7 @@ export class AppUI {
     `;
 
     this.bindMuteButton();
+    this.bindFullscreenButton();
 
     const nameInput = this.stageContainer.querySelector('#input-name') as HTMLInputElement | null;
     nameInput?.addEventListener('input', () => {
@@ -606,6 +667,7 @@ export class AppUI {
     });
 
     this.stageContainer.querySelector('#btn-create-room')?.addEventListener('click', () => {
+      void this.enterImmersiveMode();
       this.actions.onCreateRoom();
     });
 
@@ -617,6 +679,7 @@ export class AppUI {
     this.stageContainer.querySelector('#btn-join-room')?.addEventListener('click', () => {
       const code = (codeInput?.value ?? this.joinCodeInput).trim().toUpperCase();
       if (code.length === 4) {
+        void this.enterImmersiveMode();
         this.actions.onJoinRoom(code);
       } else {
         codeInput?.focus();
@@ -624,6 +687,7 @@ export class AppUI {
     });
 
     this.stageContainer.querySelector('#btn-solo')?.addEventListener('click', () => {
+      void this.enterImmersiveMode();
       this.actions.onStartSolo();
     });
 
@@ -646,6 +710,7 @@ export class AppUI {
     });
 
     this.stageContainer.querySelector('#btn-host-start')?.addEventListener('click', () => {
+      void this.enterImmersiveMode();
       this.actions.onHostStartGarage();
     });
   }
@@ -659,16 +724,17 @@ export class AppUI {
 
     this.stageContainer.innerHTML = `
       <div class="top-bar">
-        <div style="display:flex;align-items:center;gap:8px;">
-          <div class="glass-strong pill">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <div class="glass-strong pill garage-pill">
             <span class="badge badge-blue">GARAGE</span>
-            <span id="garage-timer" class="mono" style="font-size:16px;font-weight:900;">${m}:${String(s).padStart(2, '0')}</span>
+            <span id="garage-timer" class="mono" style="font-size:15px;font-weight:900;">${m}:${String(s).padStart(2, '0')}</span>
           </div>
-          <div id="garage-ready-count" class="glass pill" style="font-size:12px;color:#475569;">
+          <div id="garage-ready-count" class="glass pill garage-pill" style="font-size:12px;color:#475569;">
             ${readyCount}/${this.players.length} Ready
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          ${this.fullscreenButtonHtml()}
           ${this.muteButtonHtml()}
           <button id="btn-back-lobby" class="btn btn-ghost glass">Lobby</button>
         </div>
@@ -677,80 +743,82 @@ export class AppUI {
       <div class="garage-wrap">
         <div class="glass-strong garage-panel">
           <div class="livery-stripe"></div>
-          <div style="margin-top:2px;">
+          <div class="garage-header">
             <div style="display:flex;align-items:center;justify-content:space-between;">
-              <h2 style="font-size:17px;font-weight:900;font-style:italic;text-transform:uppercase;letter-spacing:-0.02em;">3D Setup Bay</h2>
+              <h2 class="garage-title">3D Setup Bay</h2>
               <span class="badge badge-gold">Spec Engine</span>
             </div>
-            <p style="font-size:11.5px;color:#475569;margin-top:2px;">Same engine for all drivers — tune chassis &amp; aero live.</p>
+            <p class="garage-desc">Same engine for all drivers — tune chassis &amp; aero live.</p>
           </div>
 
-          <div class="preset-row">
-            ${Object.entries(TUNING_PRESETS)
-              .map(([k, p]) => `<button class="preset-btn" data-preset="${k}" title="${p.desc}">${p.label}</button>`)
-              .join('')}
+          <div class="garage-scroll">
+            <div class="preset-row">
+              ${Object.entries(TUNING_PRESETS)
+                .map(([k, p]) => `<button class="preset-btn" data-preset="${k}" title="${p.desc}">${p.label}</button>`)
+                .join('')}
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-head">
+                <span class="slider-name">Ride Height</span>
+                <span id="val-rh" class="slider-val mono">48 mm</span>
+              </div>
+              <input id="sl-rh" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.rideHeight}" />
+              <div class="slider-hints"><span>Low Drag (Slammed)</span><span>Kerb Clearance</span></div>
+            </div>
+
+            <div id="kerb-warn" class="kerb-warn" style="display:none;">
+              ⚠ Low ride height will bottom out on Turn 3–4 sausage kerbs!
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-head">
+                <span class="slider-name">Rear Wing (Aero)</span>
+                <span id="val-rw" class="slider-val mono">12°</span>
+              </div>
+              <input id="sl-rw" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.rearWing}" />
+              <div class="slider-hints"><span>Straight Speed</span><span>Corner Downforce</span></div>
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-head">
+                <span class="slider-name">Final Drive (Gearing)</span>
+                <span id="val-fd" class="slider-val mono">3.90:1</span>
+              </div>
+              <input id="sl-fd" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.finalDrive}" />
+              <div class="slider-hints"><span>Top Speed (Tall)</span><span>Launch &amp; Exit (Short)</span></div>
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-head">
+                <span class="slider-name">Tire Pressure</span>
+                <span id="val-tp" class="slider-val mono">20.0 PSI</span>
+              </div>
+              <input id="sl-tp" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.tirePressure}" />
+              <div class="slider-hints"><span>Max Grip (Low)</span><span>Fast Roll / Drift (High)</span></div>
+            </div>
+
+            <div class="spec-grid">
+              <div class="spec-cell">
+                <div class="spec-label">Est. Top Speed</div>
+                <div id="spec-top" class="spec-value mono">146 km/h</div>
+              </div>
+              <div class="spec-cell">
+                <div class="spec-label">Acceleration</div>
+                <div id="spec-acc" class="spec-value mono">50/100</div>
+              </div>
+              <div class="spec-cell">
+                <div class="spec-label">Corner Grip</div>
+                <div id="spec-grp" class="spec-value mono">50/100</div>
+              </div>
+              <div class="spec-cell">
+                <div class="spec-label">Stability</div>
+                <div id="spec-stb" class="spec-value mono">50/100</div>
+              </div>
+            </div>
           </div>
 
-          <div class="slider-group">
-            <div class="slider-head">
-              <span class="slider-name">Ride Height</span>
-              <span id="val-rh" class="slider-val mono">48 mm</span>
-            </div>
-            <input id="sl-rh" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.rideHeight}" />
-            <div class="slider-hints"><span>Low Drag (Slammed)</span><span>Kerb Clearance</span></div>
-          </div>
-
-          <div id="kerb-warn" class="kerb-warn" style="display:none;">
-            ⚠ Low ride height will bottom out on Turn 3–4 sausage kerbs!
-          </div>
-
-          <div class="slider-group">
-            <div class="slider-head">
-              <span class="slider-name">Rear Wing (Aero)</span>
-              <span id="val-rw" class="slider-val mono">12°</span>
-            </div>
-            <input id="sl-rw" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.rearWing}" />
-            <div class="slider-hints"><span>Straight Speed</span><span>Corner Downforce</span></div>
-          </div>
-
-          <div class="slider-group">
-            <div class="slider-head">
-              <span class="slider-name">Final Drive (Gearing)</span>
-              <span id="val-fd" class="slider-val mono">3.90:1</span>
-            </div>
-            <input id="sl-fd" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.finalDrive}" />
-            <div class="slider-hints"><span>Top Speed (Tall)</span><span>Launch &amp; Exit (Short)</span></div>
-          </div>
-
-          <div class="slider-group">
-            <div class="slider-head">
-              <span class="slider-name">Tire Pressure</span>
-              <span id="val-tp" class="slider-val mono">20.0 PSI</span>
-            </div>
-            <input id="sl-tp" class="tactile-range" type="range" min="0" max="100" value="${this.tuning.tirePressure}" />
-            <div class="slider-hints"><span>Max Grip (Low)</span><span>Fast Roll / Drift (High)</span></div>
-          </div>
-
-          <div class="spec-grid">
-            <div class="spec-cell">
-              <div class="spec-label">Est. Top Speed</div>
-              <div id="spec-top" class="spec-value mono">122 km/h</div>
-            </div>
-            <div class="spec-cell">
-              <div class="spec-label">Acceleration</div>
-              <div id="spec-acc" class="spec-value mono">50/100</div>
-            </div>
-            <div class="spec-cell">
-              <div class="spec-label">Corner Grip</div>
-              <div id="spec-grp" class="spec-value mono">50/100</div>
-            </div>
-            <div class="spec-cell">
-              <div class="spec-label">Stability</div>
-              <div id="spec-stb" class="spec-value mono">50/100</div>
-            </div>
-          </div>
-
-          <div style="display:flex;gap:8px;margin-top:2px;">
+          <div class="garage-footer">
             ${
               !this.isSolo
                 ? `<button id="btn-toggle-ready" class="btn ${me?.ready ? 'btn-success' : 'btn-secondary'}" style="flex:1;">
@@ -771,6 +839,7 @@ export class AppUI {
     `;
 
     this.bindMuteButton();
+    this.bindFullscreenButton();
     this.patchGarageStats();
 
     const bindSlider = (id: string, key: keyof TuningConfig) => {
@@ -806,9 +875,11 @@ export class AppUI {
     });
 
     this.stageContainer.querySelector('#btn-toggle-ready')?.addEventListener('click', () => {
+      void this.enterImmersiveMode();
       this.actions.onToggleReady();
     });
     this.stageContainer.querySelector('#btn-skip-garage')?.addEventListener('click', () => {
+      void this.enterImmersiveMode();
       this.actions.onHostSkipGarage();
     });
     this.stageContainer.querySelector('#btn-back-lobby')?.addEventListener('click', () => {
@@ -849,11 +920,7 @@ export class AppUI {
         <div class="hud-top-right">
           <button id="btn-hud-camera" class="icon-btn" title="Switch Camera View (C)" aria-label="Switch Camera View">${this.cameraIconSvg()}</button>
           <button id="btn-hud-respawn" class="icon-btn" title="Respawn at Last Checkpoint (R)" aria-label="Respawn">${this.respawnIconSvg()}</button>
-          ${
-            this.isFullscreenSupported()
-              ? `<button id="btn-hud-fullscreen" class="icon-btn" title="Toggle Fullscreen" aria-label="Toggle Fullscreen">${this.fullscreenIconSvg(this.isFullscreenActive())}</button>`
-              : ''
-          }
+          ${this.fullscreenButtonHtml()}
           ${this.muteButtonHtml()}
           <button id="btn-hud-exit" class="icon-btn" title="Return to Lobby" aria-label="Return to Lobby">✕</button>
         </div>
@@ -934,18 +1001,13 @@ export class AppUI {
     };
 
     this.bindMuteButton();
+    this.bindFullscreenButton();
     this.stageContainer.querySelector('#btn-hud-camera')?.addEventListener('click', () => {
       this.actions.onCycleCamera();
     });
     this.stageContainer.querySelector('#btn-hud-respawn')?.addEventListener('click', () => {
       this.actions.onRespawn();
     });
-    const fsBtn = this.stageContainer.querySelector('#btn-hud-fullscreen');
-    if (fsBtn) {
-      fsBtn.addEventListener('click', () => {
-        void this.toggleFullscreen();
-      });
-    }
     this.stageContainer.querySelector('#btn-hud-exit')?.addEventListener('click', () => {
       this.actions.onReturnLobby();
     });

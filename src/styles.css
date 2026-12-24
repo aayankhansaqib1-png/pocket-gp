@@ -265,6 +265,10 @@ body {
   pointer-events: auto;
 }
 
+.rotate-overlay.visible {
+  display: flex;
+}
+
 @media (pointer: coarse) and (orientation: portrait) {
   .rotate-overlay {
     display: flex;
@@ -351,6 +355,7 @@ body {
   letter-spacing: -0.025em;
   line-height: 1.05;
   color: var(--ink);
+  margin-top: 8px;
 }
 
 .lobby-sub {
@@ -513,13 +518,49 @@ body {
   width: min(360px, 44vw);
   min-width: 300px;
   max-height: calc(100vh - 80px);
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
   border-radius: var(--radius-lg);
-  padding: 20px 20px 18px;
+  padding: 20px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.garage-header {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.garage-title {
+  font-size: 17px;
+  font-weight: 900;
+  font-style: italic;
+  text-transform: uppercase;
+  letter-spacing: -0.02em;
+}
+
+.garage-desc {
+  font-size: 11.5px;
+  color: #475569;
+  margin-top: 2px;
+}
+
+.garage-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 11px;
+  padding-right: 2px;
+}
+
+.garage-footer {
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
 }
 
 .preset-row {
@@ -1165,27 +1206,154 @@ input[type='range'].tactile-range::-moz-range-thumb {
   }
 }
 
+/* Compact Mobile Landscape Lobby & 3D Setup Bay (Garage) — fits short viewports cleanly */
+@media (max-width: 960px), (max-height: 540px) {
+  .lobby-wrap {
+    padding: 8px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+  }
+
+  .lobby-card {
+    width: min(310px, 45vw);
+    min-width: 248px;
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
+    padding: 12px 13px;
+    gap: 8px;
+    border-radius: 16px;
+  }
+
+  .lobby-title {
+    font-size: 18px;
+    margin-top: 4px;
+  }
+
+  .lobby-card .field-label {
+    font-size: 10px;
+    margin-bottom: 3px;
+  }
+
+  .lobby-card .text-input {
+    padding: 7px 10px;
+    font-size: 13px;
+  }
+
+  .lobby-card .swatches {
+    gap: 4px;
+  }
+
+  .lobby-card .btn {
+    padding: 8px 13px;
+    font-size: 12.5px;
+  }
+
+  .lobby-card .join-row .text-input {
+    width: 88px;
+    font-size: 12.5px;
+  }
+
+  /* Compact Garage Top Bar Pills so top bar stays strictly under 42px */
+  .garage-pill {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  /* Anchor Garage card cleanly below top bar (top: 52px; bottom: 10px) — zero overlap with Mute/Lobby! */
+  .garage-wrap {
+    top: 52px;
+    bottom: 10px;
+    left: 0;
+    right: 0;
+    padding: 0 max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+    align-items: stretch;
+  }
+
+  .garage-panel {
+    width: min(325px, 48vw);
+    min-width: 256px;
+    max-height: calc(100dvh - 62px);
+    height: 100%;
+    padding: 12px 13px 10px;
+    gap: 7px;
+    border-radius: 16px;
+  }
+
+  .garage-title {
+    font-size: 15px;
+  }
+
+  .garage-desc {
+    display: none;
+  }
+
+  .garage-scroll {
+    gap: 7px;
+  }
+
+  .garage-panel .preset-btn {
+    padding: 5px 4px;
+    font-size: 11px;
+  }
+
+  .garage-panel .slider-head {
+    font-size: 11px;
+  }
+
+  .garage-panel .slider-hints {
+    font-size: 9.5px;
+  }
+
+  .garage-panel input[type='range'].tactile-range {
+    height: 6px;
+  }
+
+  .garage-panel input[type='range'].tactile-range::-webkit-slider-thumb {
+    width: 17px;
+    height: 17px;
+  }
+
+  .garage-panel .spec-grid {
+    gap: 5px;
+    padding-top: 4px;
+  }
+
+  .garage-panel .spec-cell {
+    padding: 5px 7px;
+  }
+
+  .garage-panel .spec-label {
+    font-size: 9px;
+  }
+
+  .garage-panel .spec-value {
+    font-size: 13px;
+  }
+
+  .garage-footer {
+    padding-top: 6px;
+  }
+
+  .garage-footer .btn {
+    padding: 8px 12px;
+    font-size: 12.5px;
+  }
+}
+
+/* Hide Lobby eyebrow pill & subtitle on short mobile landscape viewports so all actions fit with zero scrolling */
+@media (max-height: 500px) {
+  .lobby-eyebrow,
+  .lobby-sub,
+  .lobby-divider {
+    display: none;
+  }
+
+  .lobby-title {
+    margin-top: 0;
+  }
+}
+
 @media (max-width: 760px) {
   .podium-grid {
     grid-template-columns: 1fr;
-  }
-  .lobby-wrap {
-    padding: 10px 12px;
-  }
-  .lobby-card {
-    width: min(295px, 46vw);
-    min-width: 250px;
-    padding: 15px 15px 14px;
-    gap: 9px;
-  }
-  .lobby-title {
-    font-size: 18px;
-  }
-  .garage-panel {
-    width: min(310px, 50vw);
-    min-width: 260px;
-    padding: 14px 14px 13px;
-    gap: 8px;
   }
 }
 
