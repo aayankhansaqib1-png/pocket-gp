@@ -10,6 +10,11 @@ import {
 import { computeDerivedStats, TUNING_PRESETS } from '../game/tuning';
 import { isTouchDevice } from '../game/input';
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
 export interface AppUIActions {
   onNameChange: (name: string) => void;
   onColorChange: (hex: string) => void;
@@ -102,7 +107,11 @@ export class AppUI {
 
   private loadingOverlay: HTMLElement;
   private stageContainer: HTMLElement;
+  private iosInstallModal: HTMLElement;
   private hasRenderedStage = false;
+  private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+  private installedApp = false;
+  private readonly isIosDevice: boolean;
 
   constructor(root: HTMLElement, actions: AppUIActions, canMultiplayer: boolean, initialJoinCode: string) {
     this.root = root;
@@ -110,6 +119,10 @@ export class AppUI {
     this.canMultiplayer = canMultiplayer;
     this.joinCodeInput = initialJoinCode;
     this.touchMode = isTouchDevice();
+    this.isIosDevice =
+      /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    this.installedApp = this.isRunningStandalone();
 
     // Persistent Portrait-to-Landscape Mobile Guard (CSS media query + live viewport ratio sync)
     const rotateOverlay = document.createElement('div');
@@ -147,6 +160,56 @@ export class AppUI {
     };
     document.addEventListener('fullscreenchange', syncFullscreenBtn);
     document.addEventListener('webkitfullscreenchange', syncFullscreenBtn);
+
+    // Capture Android/Chrome beforeinstallprompt & appinstalled for native Install App button
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      this.deferredInstallPrompt = e as BeforeInstallPromptEvent;
+      this.syncInstallButtonVisibility();
+    });
+    window.addEventListener('appinstalled', () => {
+      this.deferredInstallPrompt = null;
+      this.installedApp = true;
+      this.syncInstallButtonVisibility();
+    });
+
+    // Compact dismissible 2-step iOS Safari Add to Home Screen guide modal
+    this.iosInstallModal = document.createElement('div');
+    this.iosInstallModal.className = 'ios-install-backdrop';
+    this.iosInstallModal.style.display = 'none';
+    this.iosInstallModal.innerHTML = `
+      <div class="glass-strong ios-install-card">
+        <div class="livery-stripe"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:2px;">
+          <div style="display:flex;align-items:center;gap:9px;">
+            <img src="/logo.png" alt="Pocket GP" class="lobby-logo" style="width:30px;height:30px;" />
+            <h3 style="font-size:16px;font-weight:900;font-style:italic;text-transform:uppercase;">Install Pocket GP</h3>
+          </div>
+          <button id="btn-ios-close-x" class="icon-btn" style="width:30px;height:30px;" aria-label="Close">✕</button>
+        </div>
+        <ol class="ios-steps">
+          <li>
+            <span class="ios-step-num">1</span>
+            <span>Tap the <strong>Share</strong> icon (<span class="ios-share-glyph">⍐</span>) in Safari's bar</span>
+          </li>
+          <li>
+            <span class="ios-step-num">2</span>
+            <span>Scroll down and tap <strong>Add to Home Screen</strong></span>
+          </li>
+        </ol>
+        <button id="btn-ios-close" class="btn btn-primary" style="width:100%;padding:9px 14px;font-size:13px;">Got it</button>
+      </div>
+    `;
+    this.iosInstallModal.addEventListener('click', (e) => {
+      if (e.target === this.iosInstallModal) this.iosInstallModal.style.display = 'none';
+    });
+    this.iosInstallModal.querySelector('#btn-ios-close')?.addEventListener('click', () => {
+      this.iosInstallModal.style.display = 'none';
+    });
+    this.iosInstallModal.querySelector('#btn-ios-close-x')?.addEventListener('click', () => {
+      this.iosInstallModal.style.display = 'none';
+    });
+    this.root.appendChild(this.iosInstallModal);
 
     // Loading overlay
     this.loadingOverlay = document.createElement('div');
@@ -508,6 +571,50 @@ export class AppUI {
     }
   }
 
+  private isRunningStandalone(): boolean {
+    const nav = navigator as Navigator & { standalone?: boolean };
+    return (
+      window.matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches ||
+      Boolean(nav.standalone)
+    );
+  }
+
+  private canShowInstallButton(): boolean {
+    if (this.installedApp || this.isRunningStandalone()) return false;
+    return this.deferredInstallPrompt !== null || this.isIosDevice;
+  }
+
+  private syncInstallButtonVisibility(): void {
+    const btn = this.stageContainer.querySelector<HTMLElement>('#btn-install-app');
+    if (btn) {
+      btn.style.display = this.canShowInstallButton() ? 'inline-flex' : 'none';
+    }
+  }
+
+  private installIconSvg(): string {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>`;
+  }
+
+  private async handleInstallClick(): Promise<void> {
+    if (this.deferredInstallPrompt) {
+      try {
+        await this.deferredInstallPrompt.prompt();
+        const choice = await this.deferredInstallPrompt.userChoice;
+        if (choice.outcome === 'accepted') {
+          this.deferredInstallPrompt = null;
+          this.installedApp = true;
+          this.syncInstallButtonVisibility();
+        }
+      } catch {
+        // Ignore cancelled install prompt
+      }
+      return;
+    }
+    if (this.isIosDevice) {
+      this.iosInstallModal.style.display = 'flex';
+    }
+  }
+
   private fullscreenButtonHtml(): string {
     if (!this.isFullscreenSupported()) return '';
     return `<button id="btn-fullscreen" class="icon-btn" title="Toggle Fullscreen" aria-label="Toggle Fullscreen">${this.fullscreenIconSvg(this.isFullscreenActive())}</button>`;
@@ -543,6 +650,10 @@ export class AppUI {
     this.stageContainer.innerHTML = `
       <div class="top-bar" style="justify-content:flex-end;">
         <div style="display:flex;align-items:center;gap:6px;">
+          <button id="btn-install-app" class="btn btn-ghost glass install-pill-btn" style="display:${this.canShowInstallButton() ? 'inline-flex' : 'none'};" title="Install Pocket GP App">
+            ${this.installIconSvg()}
+            <span>Install App</span>
+          </button>
           ${this.fullscreenButtonHtml()}
           ${this.muteButtonHtml()}
         </div>
@@ -553,7 +664,10 @@ export class AppUI {
           <div class="livery-stripe"></div>
           <div class="lobby-header" style="margin-top:2px;">
             <div class="brand-pill lobby-eyebrow">OPEN-WHEEL MULTIPLAYER SPRINT</div>
-            <h1 class="lobby-title">POCKET GP</h1>
+            <div class="lobby-title-row">
+              <img src="/logo.png" alt="Pocket GP" class="lobby-logo" />
+              <h1 class="lobby-title">POCKET GP</h1>
+            </div>
             <p class="lobby-sub">6-Sector Circuit · 3D Tuning Garage · 3-Lap Sprint</p>
           </div>
 
@@ -650,6 +764,9 @@ export class AppUI {
 
     this.bindMuteButton();
     this.bindFullscreenButton();
+    this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
+      void this.handleInstallClick();
+    });
 
     const nameInput = this.stageContainer.querySelector('#input-name') as HTMLInputElement | null;
     nameInput?.addEventListener('input', () => {
@@ -840,6 +957,9 @@ export class AppUI {
 
     this.bindMuteButton();
     this.bindFullscreenButton();
+    this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
+      void this.handleInstallClick();
+    });
     this.patchGarageStats();
 
     const bindSlider = (id: string, key: keyof TuningConfig) => {
@@ -1002,6 +1122,9 @@ export class AppUI {
 
     this.bindMuteButton();
     this.bindFullscreenButton();
+    this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
+      void this.handleInstallClick();
+    });
     this.stageContainer.querySelector('#btn-hud-camera')?.addEventListener('click', () => {
       this.actions.onCycleCamera();
     });

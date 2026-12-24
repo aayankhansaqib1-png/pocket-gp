@@ -347,6 +347,24 @@ body {
   transition: background 0.2s ease;
 }
 
+.lobby-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.lobby-logo {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: #0f172a;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+}
+
 .lobby-title {
   font-size: 23px;
   font-weight: 900;
@@ -355,7 +373,82 @@ body {
   letter-spacing: -0.025em;
   line-height: 1.05;
   color: var(--ink);
-  margin-top: 8px;
+  margin-top: 0;
+}
+
+.install-pill-btn {
+  height: 38px;
+  padding: 0 13px;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--gp-blue);
+  border-color: rgba(14, 95, 216, 0.22);
+}
+
+/* Compact 2-Step iOS Safari Add to Home Screen Modal */
+.ios-install-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(15, 23, 42, 0.34);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  pointer-events: auto;
+}
+
+.ios-install-card {
+  position: relative;
+  width: min(340px, 92vw);
+  border-radius: 20px;
+  padding: 18px 20px 16px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ios-steps {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13.5px;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.ios-steps li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+.ios-step-num {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: rgba(14, 95, 216, 0.14);
+  color: var(--gp-blue);
+  font-size: 12px;
+  font-weight: 900;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ios-share-glyph {
+  display: inline-block;
+  font-weight: 900;
+  color: var(--gp-blue);
 }
 
 .lobby-sub {
@@ -1222,9 +1315,26 @@ input[type='range'].tactile-range::-moz-range-thumb {
     border-radius: 16px;
   }
 
+  .lobby-title-row {
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .lobby-logo {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+  }
+
   .lobby-title {
     font-size: 18px;
-    margin-top: 4px;
+    margin-top: 0;
+  }
+
+  .install-pill-btn {
+    height: 34px;
+    padding: 0 11px;
+    font-size: 11.5px;
   }
 
   .lobby-card .field-label {
@@ -1346,7 +1456,7 @@ input[type='range'].tactile-range::-moz-range-thumb {
     display: none;
   }
 
-  .lobby-title {
+  .lobby-title-row {
     margin-top: 0;
   }
 }

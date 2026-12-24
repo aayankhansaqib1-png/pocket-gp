@@ -287,3 +287,12 @@ async function bootstrap(): Promise<void> {
 }
 
 void bootstrap();
+
+// Register lightweight network-first Service Worker for Android/iOS PWA installability
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      // Non-fatal in restricted or dev contexts
+    });
+  });
+}
