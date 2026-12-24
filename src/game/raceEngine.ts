@@ -15,7 +15,7 @@ import {
   type TimingTowerEntry,
   type TuningConfig,
 } from '../types';
-import { TRACK_SCALE, type LoadedGameAssets, type TrackMarker } from './assets';
+import { type LoadedGameAssets, type TrackMarker } from './assets';
 import { KartRig } from './kartRig';
 import { KartPhysics } from './physics';
 import { computeDerivedStats, DEFAULT_TUNING } from './tuning';
@@ -164,14 +164,15 @@ export class RaceEngine {
   private emitDustAccum = 0;
   private lastKerbVibrateMs = 0;
 
-  // Garage showcase pose on sunlit scaled Main Straight pit apron (Y = 0.0 flush with asphalt!)
-  private readonly garageShowcasePos = new THREE.Vector3(0, 0.0, 16 * TRACK_SCALE.z);
+  // Garage showcase pose on sunlit Main Straight in front of Pit Wall & Start/Finish Gantry (Y = 0.0 flush!)
+  private readonly garageShowcasePos: THREE.Vector3;
 
   constructor(container: HTMLElement, assets: LoadedGameAssets, callbacks: RaceEngineCallbacks) {
     this.container = container;
     this.assets = assets;
     this.callbacks = callbacks;
     this.lastRespawnMarker = assets.startFinish;
+    this.garageShowcasePos = assets.track.showcasePose.position.clone();
 
     this.isIOS = isIOSDevice();
     this.isMobile = this.isIOS || isTouchDevice();
@@ -767,9 +768,12 @@ export class RaceEngine {
   private computeProgressScore(lap: number, nextCpIdx: number, pos: THREE.Vector3): number {
     const cps = this.assets.checkpoints;
     const totalGates = cps.length + 1;
-    const targetMarker = nextCpIdx < cps.length ? cps[nextCpIdx] : this.assets.startFinish;
-    const distToNext = pos.distanceTo(targetMarker.position);
-    return (lap - 1) * totalGates * 1000 + nextCpIdx * 1000 + Math.max(0, 500 - distToNext);
+    const q = this.assets.track.queryPoint(pos.x, pos.z);
+    // Use continuous spline progress bounded safely by checkpoint gates so anti-cut & gaps are rock-solid
+    const gateMin = (nextCpIdx / totalGates) * this.assets.track.totalLength;
+    const gateMax = ((nextCpIdx + 1) / totalGates) * this.assets.track.totalLength;
+    const clampedS = THREE.MathUtils.clamp(q.s, Math.max(0, gateMin - 60), Math.min(this.assets.track.totalLength, gateMax + 40));
+    return (lap - 1) * this.assets.track.totalLength + clampedS;
   }
 
   private checkOrderedCheckpoints(nowMs: number): void {
@@ -777,10 +781,9 @@ export class RaceEngine {
     const cps = this.assets.checkpoints;
     const pos = this.physics.position;
 
-    // Widen checkpoint & finish trigger radii proportionally to TRACK_SCALE so players never miss a gate!
-    const cpRadius = 15.5 * TRACK_SCALE.x;
-    const sfRadius = 14.5 * TRACK_SCALE.x;
-    const sfPlaneZ = 3.5 * TRACK_SCALE.z;
+    // Generous 26m radius covers the full 14m GP track + kerbs + runoff so wide lines never miss a gate
+    const cpRadius = 26.0;
+    const sfRadius = 26.0;
 
     if (this.nextCpIndex < cps.length) {
       const target = cps[this.nextCpIndex];
@@ -794,14 +797,16 @@ export class RaceEngine {
         }
         this.nextCpIndex++;
         this.sound.playCheckpointChime(false);
-        this.checkpointFlash = `SECTOR ${this.nextCpIndex}/${cps.length}`;
-        this.checkpointFlashTimer = 1.1;
+        const f1Sector = this.nextCpIndex === 2 ? 'SECTOR 1' : this.nextCpIndex === 4 ? 'SECTOR 2' : null;
+        this.checkpointFlash = f1Sector ?? `CHECKPOINT ${this.nextCpIndex}/${cps.length}`;
+        this.checkpointFlashTimer = 1.15;
       }
     } else {
       const sf = this.assets.startFinish;
       const dx = pos.x - sf.position.x;
       const dz = pos.z - sf.position.z;
-      if (dx * dx + dz * dz < sfRadius * sfRadius && dz <= sfPlaneZ) {
+      const forwardDot = dx * sf.forward.x + dz * sf.forward.z;
+      if (dx * dx + dz * dz < sfRadius * sfRadius && forwardDot >= -3.5) {
         const lapMs = nowMs - this.lapStartTimeMs;
         if (this.bestLapMs === null || lapMs < this.bestLapMs) {
           this.bestLapMs = lapMs;
@@ -1082,13 +1087,7 @@ export class RaceEngine {
       dt,
       controls,
       this.derivedStats,
-      this.assets.roadCollider,
-      this.assets.wallCollider,
-      this.assets.kerbZones,
-      this.assets.kerbMeshes,
-      this.assets.visualSurfaceMeshes,
-      this.assets.roadNormalMatrix,
-      this.assets.wallNormalMatrix,
+      this.assets.track,
       controlsLocked
     );
     this.lastSpeedNorm = out.speedNorm;
@@ -1104,7 +1103,7 @@ export class RaceEngine {
     );
     this.localRig.updateKinematics(out.forwardSpeedMs, out.steerAngleRad, dt);
 
-    // Sync 5-speed gearbox shifts, engine RPM & serrated *brrrrrt* kerb rumble (18-52 Hz) into Web Audio!
+    // Sync 5-speed gearbox shifts, engine RPM & serrated *brrrrrt* kerb / rough off-track rumble into Web Audio!
     if (out.shiftEvent) {
       this.sound.triggerShift(out.shiftEvent);
     }
@@ -1114,7 +1113,7 @@ export class RaceEngine {
       out.rpmRatio,
       controls.throttle,
       out.slipIntensity,
-      out.isOnKerb ? out.kerbRumbleIntensity : 0,
+      out.isOnKerb || out.isOffTrack ? out.kerbRumbleIntensity : 0,
       out.isBottomingOut,
       out.speedKmh
     );
@@ -1132,7 +1131,7 @@ export class RaceEngine {
       }
     }
 
-    // Drift smoke puffs & kerb bottom-out sparks
+    // Drift smoke puffs, gravel spray & kerb bottom-out sparks
     this.emitDustAccum += dt;
     if (this.emitDustAccum > 0.032) {
       if (out.isBottomingOut) {
@@ -1141,7 +1140,7 @@ export class RaceEngine {
         this.particles.emit(this.tmpVec, true);
         this.tmpVec.set(0, 0.08, -0.35).applyQuaternion(out.quaternion).add(out.position);
         this.particles.emit(this.tmpVec, true);
-      } else if (out.slipIntensity > 0.22) {
+      } else if (out.slipIntensity > 0.22 || (out.surface === 'gravel' && out.speedKmh > 16)) {
         this.emitDustAccum = 0;
         this.tmpVec.set(-0.6, 0.08, 0.68).applyQuaternion(out.quaternion).add(out.position);
         this.particles.emit(this.tmpVec, false);
@@ -1343,8 +1342,7 @@ export class RaceEngine {
 
     const leader = rankings[0];
     const leaderProg = leader ? (progMap.get(leader.playerId) ?? 0) : 0;
-    const gatesPerLap = this.assets.checkpoints.length + 1;
-    const lapProgUnit = gatesPerLap * 1000;
+    const lapProgUnit = Math.max(100, this.assets.track.totalLength);
 
     return rankings.map((r) => {
       let gapText = 'LEADER';
@@ -1357,8 +1355,8 @@ export class RaceEngine {
             const lapsDown = Math.floor(diffProg / lapProgUnit);
             gapText = `+${lapsDown} LAP`;
           } else {
-            // Convert track progress delta smoothly into approximate gap seconds (~42s lap)
-            const estSec = (diffProg / lapProgUnit) * 42.0;
+            // Convert exact meters behind leader into realistic gap seconds (~30 m/s average GP pace)
+            const estSec = diffProg / 30.0;
             gapText = `+${estSec.toFixed(2)}s`;
           }
         }

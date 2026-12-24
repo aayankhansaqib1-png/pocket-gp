@@ -703,6 +703,18 @@ export class AppUI {
     this.updateTimingTower(hud.timingTower);
   }
 
+  /**
+   * Single shared uniform-aspect world XZ -> minimap pixel projection used for
+   * the track outline, start/finish line, remote car dots, and local player arrow.
+   */
+  private worldToMinimap(x: number, z: number): [number, number] {
+    const { scale, offsetX, offsetY, minX, minZ } = this.minimapMap;
+    return [
+      offsetX + (x - minX) * scale,
+      offsetY + (z - minZ) * scale,
+    ];
+  }
+
   private ensureMinimapBase(pixelSize: number): void {
     if (!this.minimapTrack) return;
     if (this.minimapBaseCanvas && this.minimapBaseSize === pixelSize) return;
@@ -714,7 +726,7 @@ export class AppUI {
     if (!ctx) return;
 
     const t = this.minimapTrack;
-    const pad = Math.round(pixelSize * 0.13);
+    const pad = Math.round(pixelSize * 0.12);
     const spanX = Math.max(1, t.maxX - t.minX);
     const spanZ = Math.max(1, t.maxZ - t.minZ);
     const avail = pixelSize - pad * 2;
@@ -724,36 +736,31 @@ export class AppUI {
 
     this.minimapMap = { scale, offsetX, offsetY, minX: t.minX, minZ: t.minZ };
 
-    const toPx = (x: number, z: number): [number, number] => [
-      offsetX + (x - t.minX) * scale,
-      offsetY + (z - t.minZ) * scale,
-    ];
-
     if (t.points.length >= 3) {
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
 
-      // Crisp dark track outline
+      // Crisp dark track outline drawn via shared worldToMinimap()
       ctx.beginPath();
       t.points.forEach((pt, idx) => {
-        const [px, py] = toPx(pt.x, pt.z);
+        const [px, py] = this.worldToMinimap(pt.x, pt.z);
         if (idx === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       });
       ctx.closePath();
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.58)';
-      ctx.lineWidth = Math.max(6, pixelSize * 0.058);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.62)';
+      ctx.lineWidth = Math.max(6, pixelSize * 0.056);
       ctx.stroke();
 
       // Lighter asphalt inner ribbon
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.lineWidth = Math.max(3.5, pixelSize * 0.032);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
+      ctx.lineWidth = Math.max(3.2, pixelSize * 0.03);
       ctx.stroke();
     }
 
-    // Subtle Start/Finish line perpendicular tick
-    const [sfx, sfy] = toPx(t.startFinish.x, t.startFinish.z);
-    const tick = Math.max(5.5, pixelSize * 0.052);
+    // Start/Finish perpendicular line marker via shared worldToMinimap()
+    const [sfx, sfy] = this.worldToMinimap(t.startFinish.x, t.startFinish.z);
+    const tick = Math.max(5.5, pixelSize * 0.05);
     ctx.beginPath();
     ctx.moveTo(sfx - t.startFinish.nx * tick, sfy - t.startFinish.nz * tick);
     ctx.lineTo(sfx + t.startFinish.nx * tick, sfy + t.startFinish.nz * tick);
@@ -785,14 +792,12 @@ export class AppUI {
       ctx.drawImage(this.minimapBaseCanvas, 0, 0);
     }
 
-    const { scale, offsetX, offsetY, minX, minZ } = this.minimapMap;
     const dotR = Math.max(3.8, pixelSize * 0.034);
 
-    // Draw remote cars first so local player chevron always sits crisp on top
+    // Draw remote cars first via shared worldToMinimap(x, z) so local chevron sits crisp on top
     for (const r of racers) {
       if (r.isLocal) continue;
-      const px = offsetX + (r.x - minX) * scale;
-      const py = offsetY + (r.z - minZ) * scale;
+      const [px, py] = this.worldToMinimap(r.x, r.z);
       ctx.beginPath();
       ctx.arc(px, py, dotR, 0, Math.PI * 2);
       ctx.fillStyle = r.color;
@@ -804,9 +809,8 @@ export class AppUI {
 
     const local = racers.find((r) => r.isLocal);
     if (local) {
-      const px = offsetX + (local.x - minX) * scale;
-      const py = offsetY + (local.z - minZ) * scale;
-      // Forward vector in world XZ is (-sin(yaw), -cos(yaw))
+      const [px, py] = this.worldToMinimap(local.x, local.z);
+      // Forward vector in world XZ is (-sin(yaw), -cos(yaw)); canvas +X is right, +Y is +Z (down)
       const angle = Math.atan2(-Math.cos(local.yaw), -Math.sin(local.yaw));
       const sz = Math.max(6.2, pixelSize * 0.056);
 
@@ -1116,7 +1120,7 @@ export class AppUI {
               <img src="/logo.png" alt="Pocket GP" class="lobby-logo" />
               <h1 class="lobby-title">POCKET GP</h1>
             </div>
-            <p class="lobby-sub">6-Sector Circuit · 3D Tuning Garage · 3-Lap Sprint</p>
+            <p class="lobby-sub">Grand Prix Circuit · 3D Tuning Garage · 3-Lap Sprint</p>
           </div>
 
           <div class="lobby-divider"></div>
@@ -1368,7 +1372,7 @@ export class AppUI {
             </div>
 
             <div id="kerb-warn" class="kerb-warn" style="display:none;">
-              ⚠ Low ride height will bottom out on Turn 3–4 sausage kerbs!
+              ⚠ Low ride height will bottom out on Chicane sausage kerbs!
             </div>
 
             <div class="slider-group">

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { DerivedPhysicsStats } from '../types';
 import type { DrivingInput } from './input';
-import type { TrackMarker } from './assets';
+import type { ProceduralTrackData, TrackMarker, TrackSurfaceType } from '../track/proceduralTrack';
 
 export interface KartPhysicsOutput {
   position: THREE.Vector3;
@@ -19,7 +19,7 @@ export interface KartPhysicsOutput {
   shiftEvent: 'up' | 'down' | null;
   /** Stronger, authentic weight-transfer chassis suspension pitch (nose dive / squat) */
   chassisPitchRad: number;
-  /** Outward lateral body roll + subtle kerb jitter */
+  /** Outward lateral body roll + subtle kerb/off-track jitter */
   chassisRollRad: number;
   /** Speed-scaled kerb rumble intensity (0..1) when driving over red-and-white kerbs > 10 km/h */
   kerbRumbleIntensity: number;
@@ -27,24 +27,26 @@ export interface KartPhysicsOutput {
   driftBoostActive: boolean;
   onKerbZone: boolean;
   isOnKerb: boolean;
+  isOffTrack: boolean;
+  surface: TrackSurfaceType;
+  /** Continuous arc-length distance along circuit spline (0..totalLength) */
+  trackS: number;
   isBottomingOut: boolean;
   chassisJoltY: number;
   wallImpactStrength: number;
 }
 
-const DOWN = new THREE.Vector3(0, -1, 0);
 const UP = new THREE.Vector3(0, 1, 0);
 const IDLE_RPM = 2500;
 const REDLINE_RPM = 12500;
 
 /**
- * Planted, authentic Formula SAE / open-wheel kart physics:
- * - Realistic launch & power curve: 0–60 km/h ~2.2s, 0–100 km/h ~4.5s, top speed ~118–135 km/h
- * - Rock-solid straight-line tracking + planted steering with trail-braking turn-in bite
- * - Stronger visible weight-transfer pitch (nose dive / squat) and body roll on chassis
- * - Full-circuit red-and-white kerb detection (both wheel tracks) for vibration, rumble & haptics
- * - Turn 3–4 sausage kerb bottom-out detection for low Ride Height setups
- * - Progressive cornering tire scrub + smooth tangential wall glancing
+ * Planted, authentic open-wheel kart physics on the procedural Grand Prix circuit:
+ * - Silky-smooth mathematical Y=0 road elevation (zero polygon seams or hover)
+ * - Exact O(1) spline lookup for individual wheel red-and-white kerb detection
+ * - Realistic grass & gravel off-track speed drag + rough rumble
+ * - Smooth analytical barrier wall glancing (never snags or gets stuck)
+ * - Realistic launch & power curve: 0-60 km/h ~2.2s, 0-100 km/h ~4.5s, top speed ~118-135 km/h
  */
 export class KartPhysics {
   public readonly position = new THREE.Vector3();
@@ -55,8 +57,7 @@ export class KartPhysics {
   public forwardSpeed = 0;
   public steerAngleRad = 0;
 
-  private surfaceNormal = new THREE.Vector3(0, 1, 0);
-  private raycaster = new THREE.Raycaster();
+  private lastSplineIdx = 0;
   private joltPhase = 0;
 
   // Smoothed G-forces for authentic weight-transfer chassis pitch & roll
@@ -64,10 +65,6 @@ export class KartPhysics {
   private smoothAy = 0;
   private chassisPitchRad = 0;
   private chassisRollRad = 0;
-  private lastGroundY = 0;
-  private kerbRayFrame = 0;
-  private cachedWheelOnKerb = false;
-  private cachedOnKerbZone = false;
 
   // Controlled Space-bar drift state
   private driftActive = false;
@@ -81,27 +78,19 @@ export class KartPhysics {
   // Scratch vectors
   private readonly tmpFwd = new THREE.Vector3();
   private readonly tmpRight = new THREE.Vector3();
-  private readonly tmpOrigin = new THREE.Vector3();
-  private readonly tmpDir = new THREE.Vector3();
-  private readonly tmpNormal = new THREE.Vector3();
   private readonly tmpQuatYaw = new THREE.Quaternion();
-  private readonly tmpQuatTilt = new THREE.Quaternion();
 
   public placeAtMarker(marker: TrackMarker): void {
-    this.position.copy(marker.position);
-    this.lastGroundY = this.position.y;
+    this.position.set(marker.position.x, 0.0, marker.position.z);
     this.velocity.set(0, 0, 0);
     this.yaw = marker.yaw;
     this.forwardSpeed = 0;
     this.steerAngleRad = 0;
-    this.surfaceNormal.copy(marker.up);
+    this.lastSplineIdx = -1;
     this.smoothAx = 0;
     this.smoothAy = 0;
     this.chassisPitchRad = 0;
     this.chassisRollRad = 0;
-    this.kerbRayFrame = 0;
-    this.cachedWheelOnKerb = false;
-    this.cachedOnKerbZone = false;
     this.driftActive = false;
     this.driftDir = 0;
     this.driftChargeSec = 0;
@@ -111,12 +100,12 @@ export class KartPhysics {
   }
 
   public restoreTransform(pos: [number, number, number], yaw: number): void {
-    this.position.set(pos[0], pos[1], pos[2]);
-    this.lastGroundY = pos[1];
+    this.position.set(pos[0], 0.0, pos[2]);
     this.velocity.set(0, 0, 0);
     this.yaw = yaw;
     this.forwardSpeed = 0;
     this.steerAngleRad = 0;
+    this.lastSplineIdx = -1;
     this.driftActive = false;
     this.updateQuaternion();
   }
@@ -125,13 +114,7 @@ export class KartPhysics {
     dt: number,
     input: DrivingInput,
     stats: DerivedPhysicsStats,
-    roadCollider: THREE.Mesh,
-    wallCollider: THREE.Mesh,
-    kerbZones: THREE.Mesh | null,
-    kerbMeshes: THREE.Mesh[],
-    visualSurfaceMeshes: THREE.Mesh[],
-    roadNormalMatrix: THREE.Matrix3,
-    wallNormalMatrix: THREE.Matrix3,
+    track: ProceduralTrackData,
     controlsLocked: boolean
   ): KartPhysicsOutput {
     const safeDt = Math.min(dt, 0.05);
@@ -145,7 +128,6 @@ export class KartPhysics {
     let vLat = this.velocity.x * this.tmpRight.x + this.velocity.z * this.tmpRight.z;
     const prevVFwd = vFwd;
     const absSpeed = Math.hypot(vFwd, vLat);
-    const speedKmhNow = absSpeed * 3.6;
     const speedNorm = THREE.MathUtils.clamp(absSpeed / Math.max(28, stats.topSpeedMs), 0, 1);
 
     const throttle = controlsLocked ? 0 : input.throttle;
@@ -153,66 +135,44 @@ export class KartPhysics {
     const steerInput = controlsLocked ? 0 : input.steer;
     const driftHeld = !controlsLocked && input.drift;
 
-    // 1. Front-left & front-right wheel downward raycasts against track_visual kerbMeshes
-    //    + Turn 3-4 kerbZones + 1.5cm-12cm raised lip step check (every 2nd frame for 60 FPS mobile)
-    let onKerbZone = this.cachedOnKerbZone;
-    let wheelOnKerb = this.cachedWheelOnKerb;
-    this.kerbRayFrame = (this.kerbRayFrame + 1) & 1;
+    // 1. Exact O(1) Spline Surface Check at Kart Center + All 4 Wheels (zero raycast jitter!)
+    const hint = this.lastSplineIdx >= 0 ? this.lastSplineIdx : undefined;
+    const centerQ = track.queryPoint(this.position.x, this.position.z, hint);
+    this.lastSplineIdx = centerQ.sampleIndex;
 
-    if (this.kerbRayFrame === 0) {
-      onKerbZone = false;
-      wheelOnKerb = false;
+    let wheelOnKerb = centerQ.surface === 'kerb' || centerQ.surface === 'chicane_kerb';
+    let onKerbZone = centerQ.surface === 'chicane_kerb';
+    let offTrackWheels = 0;
+    let gravelWheels = 0;
 
-      if (kerbZones) {
-        this.tmpOrigin.set(this.position.x, this.position.y + 1.8, this.position.z);
-        this.raycaster.set(this.tmpOrigin, DOWN);
-        this.raycaster.far = 3.2;
-        if (this.raycaster.intersectObject(kerbZones, false).length > 0) {
-          onKerbZone = true;
-          wheelOnKerb = true;
-        }
+    // Check FL, FR, RL, RR wheel footprints directly against the mathematical spline!
+    const wheelOffsets: [number, number][] = [
+      [-0.58, 0.68],
+      [0.58, 0.68],
+      [-0.61, -0.66],
+      [0.61, -0.66],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const [sideX, fwdZ] = wheelOffsets[i];
+      const wx = this.position.x + this.tmpRight.x * sideX + this.tmpFwd.x * fwdZ;
+      const wz = this.position.z + this.tmpRight.z * sideX + this.tmpFwd.z * fwdZ;
+      const surf = track.querySurface(wx, wz, centerQ.sampleIndex);
+      if (surf === 'kerb') {
+        wheelOnKerb = true;
+      } else if (surf === 'chicane_kerb') {
+        wheelOnKerb = true;
+        onKerbZone = true;
+      } else if (surf === 'gravel') {
+        offTrackWheels++;
+        gravelWheels++;
+      } else if (surf === 'grass') {
+        offTrackWheels++;
       }
-
-      if (!wheelOnKerb && speedKmhNow > 8.0) {
-        // Exact front-left (-0.58, -0.68) and front-right (+0.58, -0.68) wheel world positions
-        // (along tmpFwd = -Z forward, front axle is +0.68m along tmpFwd)
-        const frontWheels: [number, number][] = [
-          [-0.58, 0.68],
-          [0.58, 0.68],
-        ];
-        this.raycaster.far = 2.6;
-
-        for (const [sideX, fwdZ] of frontWheels) {
-          const wx = this.position.x + this.tmpRight.x * sideX + this.tmpFwd.x * fwdZ;
-          const wz = this.position.z + this.tmpRight.z * sideX + this.tmpFwd.z * fwdZ;
-          this.tmpOrigin.set(wx, this.position.y + 1.35, wz);
-          this.raycaster.set(this.tmpOrigin, DOWN);
-
-          if (kerbMeshes.length > 0 && this.raycaster.intersectObjects(kerbMeshes, false).length > 0) {
-            wheelOnKerb = true;
-            break;
-          }
-
-          // Fallback: detect any 1.5cm–12cm raised kerb lip step between track_visual.glb & road_collider
-          if (visualSurfaceMeshes.length > 0) {
-            const visHits = this.raycaster.intersectObjects(visualSurfaceMeshes, false);
-            if (visHits.length > 0) {
-              const colHits = this.raycaster.intersectObject(roadCollider, false);
-              if (colHits.length > 0) {
-                const lipStep = visHits[0].point.y - colHits[0].point.y;
-                if (lipStep >= 0.015 && lipStep <= 0.12) {
-                  wheelOnKerb = true;
-                  break;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      this.cachedOnKerbZone = onKerbZone;
-      this.cachedWheelOnKerb = wheelOnKerb;
     }
+
+    const isOnGravel = centerQ.surface === 'gravel' || gravelWheels >= 2;
+    const isOnGrass = !isOnGravel && (centerQ.surface === 'grass' || offTrackWheels >= 2);
+    const isOffTrack = isOnGravel || isOnGrass;
 
     let isBottomingOut = false;
     let chassisJoltY = 0;
@@ -229,7 +189,7 @@ export class KartPhysics {
       this.driftBoostTimer = Math.max(0, this.driftBoostTimer - safeDt);
     }
 
-    const canDriftSpeed = vFwd > 10.0;
+    const canDriftSpeed = vFwd > 10.0 && !isOnGravel;
     if (driftHeld && canDriftSpeed) {
       if (!this.driftActive && Math.abs(steerInput) > 0.18) {
         this.driftActive = true;
@@ -250,8 +210,7 @@ export class KartPhysics {
       this.driftChargeSec = 0;
     }
 
-    // 3. Realistic Formula SAE Acceleration, Progressive Torque, Aero Drag & Cornering Tire Scrub
-    // Calibrated for: 0-60 km/h in ~2.2s, 0-100 km/h in ~4.5s, top speed ~118-135 km/h
+    // 3. Realistic Acceleration, Progressive Torque, Aero Drag, Cornering Scrub & Off-Track Drag
     const boostActive = this.driftBoostTimer > 0;
     const absSteer = Math.abs(steerInput);
     const steerLock = absSteer > 0.15 ? (absSteer - 0.15) / 0.85 : 0;
@@ -259,17 +218,20 @@ export class KartPhysics {
 
     if (throttle > 0.01) {
       const speedFrac = Math.max(0, vFwd / stats.topSpeedMs);
-      // Smooth progressive torque curve: realistic launch off line, strong mid-range, smooth top taper
       const powerband = 0.86 + 0.18 * Math.sin(Math.min(1, speedFrac / 0.52) * (Math.PI * 0.5));
       const topTaper = Math.max(0.36, 1.0 - Math.pow(speedFrac, 1.85) * 0.56);
       const boostBonus = boostActive ? 3.2 : 0;
       const steerAccelMult = 1.0 - steerLockSq * 0.40;
-      vFwd += throttle * (stats.accelMs2 * powerband * topTaper * steerAccelMult + boostBonus) * safeDt;
+      const offTrackPowerMult = isOnGravel ? 0.56 : isOnGrass ? 0.78 : 1.0;
+      vFwd +=
+        throttle *
+        (stats.accelMs2 * powerband * topTaper * steerAccelMult * offTrackPowerMult + boostBonus) *
+        safeDt;
     }
 
     if (brake > 0.01) {
       if (vFwd > 0.8) {
-        const brakeDecel = this.driftActive && throttle > 0.3 ? 6.0 : 24.5;
+        const brakeDecel = this.driftActive && throttle > 0.3 ? 6.0 : 25.5;
         vFwd = Math.max(0, vFwd - brake * brakeDecel * safeDt);
       } else if (!driftHeld) {
         vFwd = Math.max(-7.5, vFwd - brake * 10.5 * safeDt);
@@ -289,8 +251,15 @@ export class KartPhysics {
         gripRelief;
     }
 
-    // Realistic rolling + quadratic aerodynamic drag (balances cleanly right at stats.topSpeedMs!)
-    const dragDecel = 0.42 + stats.aeroDrag * vFwd * Math.abs(vFwd) + cornerDragDecel;
+    // Off-track grass & gravel speed drag (gravel traps slow wide cars decisively!)
+    let offTrackDrag = 0;
+    if (isOnGravel && Math.abs(vFwd) > 3.5) {
+      offTrackDrag = 7.5 + Math.abs(vFwd) * 0.42;
+    } else if (isOnGrass && Math.abs(vFwd) > 5.0) {
+      offTrackDrag = 2.8 + Math.abs(vFwd) * 0.16;
+    }
+
+    const dragDecel = 0.42 + stats.aeroDrag * vFwd * Math.abs(vFwd) + cornerDragDecel + offTrackDrag;
     if (Math.abs(vFwd) > 0.05) {
       vFwd -= Math.sign(vFwd) * dragDecel * safeDt;
     } else if (throttle < 0.01 && brake < 0.01) {
@@ -302,18 +271,19 @@ export class KartPhysics {
       vFwd += (effectiveMaxSpeed - vFwd) * Math.min(1, safeDt * 5.0);
     }
 
-    // 4. Planted, Authentic Speed-Sensitive Steering with Subtle Trail-Braking Turn-In Bite
+    // 4. Planted Speed-Sensitive Steering with Subtle Trail-Braking Turn-In Bite
     const speedSteerCurve = 2.55 - Math.pow(speedNorm, 0.85) * 1.18;
     const speedGate = Math.min(1, absSpeed / 3.2);
     const reverseSign = vFwd < -0.4 ? -1 : 1;
 
     this.steerAngleRad = steerInput * (0.43 - speedNorm * 0.17);
 
-    // Subtle trail-braking front bite: braking while turning shifts weight forward onto front tires
     const trailBrakeBite = brake > 0.15 && vFwd > 8.0 && !this.driftActive ? 1.0 + brake * 0.11 : 1.0;
+    const surfaceGripMult = isOnGravel ? 0.72 : isOnGrass ? 0.84 : 1.0;
     const gripAuthority =
       (0.92 + (stats.mechanicalGrip - 1.0) * 0.22 + stats.aeroDownforce * speedNorm * 0.22) *
-      trailBrakeBite;
+      trailBrakeBite *
+      surfaceGripMult;
 
     let yawRate: number;
     if (this.driftActive) {
@@ -331,12 +301,13 @@ export class KartPhysics {
     this.tmpFwd.set(-sinY2, 0, -cosY2);
     this.tmpRight.set(cosY2, 0, -sinY2);
 
-    // 5. Balanced Lateral Tire Grip (planted on straights & corners, controllable slide on Space drift)
+    // 5. Balanced Lateral Tire Grip
     const prevLat = this.velocity.x * this.tmpRight.x + this.velocity.z * this.tmpRight.z;
-    const baseLateralGrip = stats.mechanicalGrip * 1.25 + stats.aeroDownforce * speedNorm * speedNorm * 1.35;
+    const baseLateralGrip =
+      (stats.mechanicalGrip * 1.25 + stats.aeroDownforce * speedNorm * speedNorm * 1.35) * surfaceGripMult;
     const lateralStiffness = this.driftActive
       ? Math.max(2.2, (3.5 * baseLateralGrip) / Math.max(0.75, stats.driftFactor))
-      : Math.max(8.2, 11.8 * baseLateralGrip);
+      : Math.max(7.2, 11.8 * baseLateralGrip);
 
     vLat = prevLat * Math.exp(-lateralStiffness * safeDt);
     if (!this.driftActive && Math.abs(vLat) < 0.04) {
@@ -354,72 +325,72 @@ export class KartPhysics {
     this.velocity.x = this.tmpFwd.x * vFwd + this.tmpRight.x * vLat;
     this.velocity.z = this.tmpFwd.z * vFwd + this.tmpRight.z * vLat;
 
-    // 6. Integrate horizontal motion
+    // 6. Integrate horizontal motion on silky-smooth Y = 0 plane
     this.position.x += this.velocity.x * safeDt;
     this.position.z += this.velocity.z * safeDt;
+    this.position.y = 0.0;
 
-    // 7. Smooth Tangential Wall Glancing
-    const wallImpactStrength = this.resolveWallGlancing(wallCollider, wallNormalMatrix, safeDt);
+    // 7. Smooth Analytical Barrier Wall Glancing (impossible to clip or get stuck!)
+    const postQ = track.queryPoint(this.position.x, this.position.z, this.lastSplineIdx);
+    this.lastSplineIdx = postQ.sampleIndex;
+
+    const kartRadius = 1.08;
+    let wallImpactStrength = 0;
+
+    if (postQ.lateralOffset > postQ.rightWallDist - kartRadius) {
+      const pen = postQ.lateralOffset - (postQ.rightWallDist - kartRadius);
+      // Inward normal points LEFT (-right)
+      const nx = -postQ.rx;
+      const nz = -postQ.rz;
+      this.position.x += nx * (pen + 0.02);
+      this.position.z += nz * (pen + 0.02);
+      wallImpactStrength = this.applyWallSlide(nx, nz, safeDt);
+    } else if (postQ.lateralOffset < -(postQ.leftWallDist - kartRadius)) {
+      const pen = -(postQ.leftWallDist - kartRadius) - postQ.lateralOffset;
+      // Inward normal points RIGHT (+right)
+      const nx = postQ.rx;
+      const nz = postQ.rz;
+      this.position.x += nx * (pen + 0.02);
+      this.position.z += nz * (pen + 0.02);
+      wallImpactStrength = this.applyWallSlide(nx, nz, safeDt);
+    }
 
     vFwd = this.velocity.x * this.tmpFwd.x + this.velocity.z * this.tmpFwd.z;
     vLat = this.velocity.x * this.tmpRight.x + this.velocity.z * this.tmpRight.z;
 
-    // 8. Ground Elevation & Exact Normal Raycast onto scaled road_collider
-    this.tmpOrigin.set(this.position.x, this.position.y + 3.5, this.position.z);
-    this.raycaster.set(this.tmpOrigin, DOWN);
-    this.raycaster.far = 11.0;
-    let bumpDeltaY = 0;
-    const roadHits = this.raycaster.intersectObject(roadCollider, false);
-    if (roadHits.length > 0) {
-      const hit = roadHits[0];
-      // Snap visual tire bottoms flush to asphalt (0.0m hover gap) so the kart looks planted on the road
-      const targetY = hit.point.y;
-      bumpDeltaY = Math.abs(targetY - this.lastGroundY);
-      this.lastGroundY = targetY;
-      this.position.y += (targetY - this.position.y) * Math.min(1, safeDt * 30.0);
-
-      if (hit.face) {
-        this.tmpNormal.copy(hit.face.normal).applyMatrix3(roadNormalMatrix).normalize();
-        if (this.tmpNormal.y < 0) this.tmpNormal.negate();
-        this.surfaceNormal.lerp(this.tmpNormal, Math.min(1, safeDt * 11.0)).normalize();
-      }
-    }
-
-    // Gentle slope gravity assist on Turn 6 Rollercoaster Crest
-    const slopeAccel = -this.tmpFwd.dot(this.surfaceNormal) * 9.5;
-    if (Math.abs(slopeAccel) > 0.08 && !controlsLocked) {
-      vFwd += slopeAccel * safeDt;
-      this.velocity.x = this.tmpFwd.x * vFwd + this.tmpRight.x * vLat;
-      this.velocity.z = this.tmpFwd.z * vFwd + this.tmpRight.z * vLat;
-    }
-
-    // 9. Unmistakable Kerb Vibration (> 10 km/h whenever either front wheel hits a red-and-white kerb)
+    // 8. Unmistakable Kerb Vibration & Rough Off-Track Rumble (> 10 km/h)
     const finalSpeedKmh = Math.abs(vFwd) * 3.6;
-    const isOnKerb = (wheelOnKerb || bumpDeltaY > 0.085) && finalSpeedKmh > 10.0;
+    const isOnKerb = wheelOnKerb && finalSpeedKmh > 10.0;
+    const roughOffTrack = isOffTrack && finalSpeedKmh > 14.0;
     let kerbRumbleIntensity = 0;
+
     if (isOnKerb) {
-      const kerbSpeedFactor = THREE.MathUtils.clamp((finalSpeedKmh - 10.0) / 90.0, 0.35, 1.0);
+      const kerbSpeedFactor = THREE.MathUtils.clamp((finalSpeedKmh - 10.0) / 90.0, 0.4, 1.0);
       kerbRumbleIntensity = isBottomingOut ? 1.0 : kerbSpeedFactor;
-      const freq = isBottomingOut ? 68.0 : 42.0 + kerbSpeedFactor * 28.0;
+      const freq = isBottomingOut ? 68.0 : 44.0 + kerbSpeedFactor * 28.0;
       this.joltPhase += safeDt * freq;
-      // Crisp, visible chassis suspension chatter over kerb ridges!
       const amp = isBottomingOut
         ? 0.036 + stats.bottomOutRisk * 0.044
-        : 0.018 + kerbSpeedFactor * 0.022;
+        : 0.019 + kerbSpeedFactor * 0.022;
       chassisJoltY = Math.sin(this.joltPhase) * amp;
-      kerbRollJitter = Math.sin(this.joltPhase * 0.85) * (isBottomingOut ? 0.042 : 0.026 * kerbSpeedFactor);
+      kerbRollJitter =
+        Math.sin(this.joltPhase * 0.85) * (isBottomingOut ? 0.042 : 0.026 * kerbSpeedFactor);
+    } else if (roughOffTrack) {
+      const offFactor = THREE.MathUtils.clamp((finalSpeedKmh - 14.0) / 85.0, 0.25, 0.85);
+      kerbRumbleIntensity = isOnGravel ? offFactor * 0.72 : offFactor * 0.42;
+      this.joltPhase += safeDt * (isOnGravel ? 36.0 : 26.0);
+      chassisJoltY = Math.sin(this.joltPhase) * (isOnGravel ? 0.024 : 0.013) * offFactor;
+      kerbRollJitter = Math.cos(this.joltPhase * 0.73) * (isOnGravel ? 0.024 : 0.012) * offFactor;
     }
 
-    // 10. Stronger, Authentic Weight-Transfer Suspension Pitch (Nose Dive / Squat) & Outward Body Roll
+    // 9. Weight-Transfer Suspension Pitch (Nose Dive / Squat) & Outward Body Roll
     const actualAx = THREE.MathUtils.clamp((vFwd - prevVFwd) / Math.max(0.004, safeDt), -25, 14);
     const actualAy = THREE.MathUtils.clamp(vFwd * yawRate, -22, 22);
     const gSmooth = 1 - Math.exp(-10.0 * safeDt);
     this.smoothAx += (actualAx - this.smoothAx) * gSmooth;
     this.smoothAy += (actualAy - this.smoothAy) * gSmooth;
 
-    // Positive X rotation pitches nose UP (squat under accel); negative pitches nose DOWN (braking dive!)
     const targetPitch = THREE.MathUtils.clamp(this.smoothAx * 0.0036, -0.068, 0.048);
-    // Turning LEFT (actualAy > 0) rolls sprung chassis outward to the RIGHT (-Z rotation)
     const targetRoll = THREE.MathUtils.clamp(-this.smoothAy * 0.0042, -0.078, 0.078) + kerbRollJitter;
     const suspSmooth = 1 - Math.exp(-12.5 * safeDt);
     this.chassisPitchRad += (targetPitch - this.chassisPitchRad) * suspSmooth;
@@ -428,7 +399,7 @@ export class KartPhysics {
     this.forwardSpeed = vFwd;
     this.updateQuaternion();
 
-    // Clean visual/audio 5-speed sequential gear & RPM mapping
+    // 10. Visual/Audio 5-Speed Sequential Gear & RPM Mapping
     const finalSpeedNorm = THREE.MathUtils.clamp(Math.abs(vFwd) / Math.max(28, stats.topSpeedMs), 0, 1.05);
     let shiftEvent: 'up' | 'down' | null = null;
     const isReverse = vFwd < -0.35;
@@ -485,81 +456,43 @@ export class KartPhysics {
       driftBoostActive: boostActive,
       onKerbZone,
       isOnKerb,
+      isOffTrack,
+      surface: isOnGravel ? 'gravel' : isOnGrass ? 'grass' : isOnKerb ? (onKerbZone ? 'chicane_kerb' : 'kerb') : 'asphalt',
+      trackS: postQ.s,
       isBottomingOut,
       chassisJoltY,
       wallImpactStrength,
     };
   }
 
-  private resolveWallGlancing(wallCollider: THREE.Mesh, wallNormalMatrix: THREE.Matrix3, dt: number): number {
-    const feelerRadius = 1.06;
-    const angles = [0, 0.42, -0.42, Math.PI * 0.5, -Math.PI * 0.5, Math.PI - 0.48, -Math.PI + 0.48, Math.PI];
-    let maxImpact = 0;
+  private applyWallSlide(nx: number, nz: number, dt: number): number {
+    const vn = this.velocity.x * nx + this.velocity.z * nz;
+    if (vn >= 0) return 0;
 
-    this.tmpOrigin.set(this.position.x, this.position.y + 0.60, this.position.z);
+    const speedBefore = Math.hypot(this.velocity.x, this.velocity.z);
+    const impactFrac = speedBefore > 0.5 ? Math.min(1, -vn / speedBefore) : 0;
+    const impactStrength = Math.min(1, -vn / 18.0);
 
-    for (let i = 0; i < angles.length; i++) {
-      const a = this.yaw + angles[i];
-      this.tmpDir.set(-Math.sin(a), 0, -Math.cos(a)).normalize();
-      this.raycaster.set(this.tmpOrigin, this.tmpDir);
-      this.raycaster.far = feelerRadius;
+    // Project velocity cleanly onto the barrier tangent
+    this.velocity.x -= nx * (vn * 1.04);
+    this.velocity.z -= nz * (vn * 1.04);
 
-      const hits = this.raycaster.intersectObject(wallCollider, false);
-      if (hits.length > 0) {
-        const hit = hits[0];
-        const pen = feelerRadius - hit.distance;
-        if (pen > 0.001) {
-          if (hit.face) {
-            this.tmpNormal.copy(hit.face.normal).applyMatrix3(wallNormalMatrix);
-            this.tmpNormal.y = 0;
-            if (this.tmpNormal.lengthSq() < 1e-4) {
-              this.tmpNormal.copy(this.tmpDir).negate();
-            } else {
-              this.tmpNormal.normalize();
-            }
-            if (this.tmpNormal.dot(this.tmpDir) > 0) {
-              this.tmpNormal.negate();
-            }
-          } else {
-            this.tmpNormal.copy(this.tmpDir).negate();
-          }
+    const retain = 0.96 - impactFrac * 0.14;
+    this.velocity.x *= retain;
+    this.velocity.z *= retain;
 
-          this.position.x += this.tmpNormal.x * (pen + 0.03);
-          this.position.z += this.tmpNormal.z * (pen + 0.03);
-          this.tmpOrigin.x = this.position.x;
-          this.tmpOrigin.z = this.position.z;
-
-          const vn = this.velocity.x * this.tmpNormal.x + this.velocity.z * this.tmpNormal.z;
-          if (vn < 0) {
-            const speedBefore = Math.hypot(this.velocity.x, this.velocity.z);
-            const impactFrac = speedBefore > 0.5 ? Math.min(1, -vn / speedBefore) : 0;
-            const impactStrength = Math.min(1, -vn / 18.0);
-            if (impactStrength > maxImpact) maxImpact = impactStrength;
-
-            this.velocity.x -= this.tmpNormal.x * (vn * 1.04);
-            this.velocity.z -= this.tmpNormal.z * (vn * 1.04);
-
-            const retain = 0.96 - impactFrac * 0.12;
-            this.velocity.x *= retain;
-            this.velocity.z *= retain;
-
-            const fwdDotN = this.tmpFwd.x * this.tmpNormal.x + this.tmpFwd.z * this.tmpNormal.z;
-            if (fwdDotN < -0.05) {
-              const crossY = this.tmpFwd.z * this.tmpNormal.x - this.tmpFwd.x * this.tmpNormal.z;
-              this.yaw += Math.sign(crossY) * Math.min(0.45, Math.abs(fwdDotN) * 2.4) * dt * 4.8;
-            }
-          }
-        }
-      }
+    // Gently straighten nose parallel to wall so karts glance cleanly instead of sticking
+    const fwdDotN = this.tmpFwd.x * nx + this.tmpFwd.z * nz;
+    if (fwdDotN < -0.05) {
+      const crossY = this.tmpFwd.z * nx - this.tmpFwd.x * nz;
+      this.yaw += Math.sign(crossY) * Math.min(0.45, Math.abs(fwdDotN) * 2.4) * dt * 4.8;
     }
 
-    return maxImpact;
+    return impactStrength;
   }
 
   private updateQuaternion(): void {
-    // Align kart base to road banking/slope + heading; dynamic weight-transfer pitch/roll drives chassis directly
-    this.tmpQuatTilt.setFromUnitVectors(UP, this.surfaceNormal);
     this.tmpQuatYaw.setFromAxisAngle(UP, this.yaw);
-    this.quaternion.copy(this.tmpQuatTilt).multiply(this.tmpQuatYaw);
+    this.quaternion.copy(this.tmpQuatYaw);
   }
 }
