@@ -52,6 +52,21 @@ export class SoundEngine {
   private burbleUntil = 0;
   private lastWallBumpTime = 0;
 
+  constructor() {
+    // Keep iOS / WebKit AudioContext alive across taps and app background/foreground switches
+    const tryResume = () => {
+      if (this.ctx && this.ctx.state !== 'running') {
+        void this.ctx.resume().catch(() => undefined);
+      }
+    };
+    window.addEventListener('pointerdown', tryResume, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        tryResume();
+      }
+    });
+  }
+
   public unlock(): void {
     if (!this.ctx) {
       const AudioCtx =

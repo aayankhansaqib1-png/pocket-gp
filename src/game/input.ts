@@ -190,3 +190,10 @@ export function isTouchDevice(): boolean {
     window.matchMedia('(pointer: coarse)').matches
   );
 }
+
+export function isIOSDevice(): boolean {
+  return (
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}

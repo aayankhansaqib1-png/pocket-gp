@@ -8,7 +8,7 @@ import {
   type TuningConfig,
 } from '../types';
 import { computeDerivedStats, TUNING_PRESETS } from '../game/tuning';
-import { isTouchDevice } from '../game/input';
+import { isIOSDevice, isTouchDevice } from '../game/input';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -119,9 +119,7 @@ export class AppUI {
     this.canMultiplayer = canMultiplayer;
     this.joinCodeInput = initialJoinCode;
     this.touchMode = isTouchDevice();
-    this.isIosDevice =
-      /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    this.isIosDevice = isIOSDevice();
     this.installedApp = this.isRunningStandalone();
 
     // Persistent Portrait-to-Landscape Mobile Guard (CSS media query + live viewport ratio sync)
@@ -1074,15 +1072,15 @@ export class AppUI {
         this.touchMode
           ? `
         <div class="touch-controls">
-          <div class="touch-left">
-            <button id="tc-left" class="touch-btn" aria-label="Steer Left">
+          <div id="tc-steer-zone" class="touch-left steer-slide-zone" aria-label="Thumb-slide steering">
+            <div id="tc-left" class="touch-btn steer-pad" role="button" aria-label="Steer Left">
               <span style="font-size:20px;line-height:1;">◀</span>
               <span style="font-size:9px;letter-spacing:0.06em;">LEFT</span>
-            </button>
-            <button id="tc-right" class="touch-btn" aria-label="Steer Right">
+            </div>
+            <div id="tc-right" class="touch-btn steer-pad" role="button" aria-label="Steer Right">
               <span style="font-size:20px;line-height:1;">▶</span>
               <span style="font-size:9px;letter-spacing:0.06em;">RIGHT</span>
-            </button>
+            </div>
           </div>
           <div class="touch-right">
             <button id="tc-brake" class="touch-btn brake" aria-label="Brake or Drift">
@@ -1136,28 +1134,96 @@ export class AppUI {
     });
 
     if (this.touchMode) {
-      const bindHold = (id: string, control: 'left' | 'right' | 'gas' | 'brake') => {
-        const el = this.stageContainer.querySelector(`#${id}`);
-        if (!el) return;
-        const down = (e: Event) => {
+      // Continuous Thumb-Slide Steering Zone: tap either side OR slide thumb smoothly across LEFT <-> RIGHT
+      const steerZone = this.stageContainer.querySelector<HTMLElement>('#tc-steer-zone');
+      const leftPad = this.stageContainer.querySelector<HTMLElement>('#tc-left');
+      const rightPad = this.stageContainer.querySelector<HTMLElement>('#tc-right');
+      let activeSteerPointerId: number | null = null;
+
+      const applySteerAtClientX = (clientX: number) => {
+        if (!steerZone) return;
+        const rect = steerZone.getBoundingClientRect();
+        const centerX = rect.left + rect.width * 0.5;
+        const goLeft = clientX < centerX;
+        leftPad?.classList.toggle('pressed', goLeft);
+        rightPad?.classList.toggle('pressed', !goLeft);
+        this.actions.onTouchInput('left', goLeft);
+        this.actions.onTouchInput('right', !goLeft);
+      };
+
+      const releaseSteer = () => {
+        activeSteerPointerId = null;
+        leftPad?.classList.remove('pressed');
+        rightPad?.classList.remove('pressed');
+        this.actions.onTouchInput('left', false);
+        this.actions.onTouchInput('right', false);
+      };
+
+      if (steerZone) {
+        steerZone.addEventListener('pointerdown', (e: PointerEvent) => {
           e.preventDefault();
+          activeSteerPointerId = e.pointerId;
+          try {
+            steerZone.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore capture errors on older WebKit
+          }
+          applySteerAtClientX(e.clientX);
+        });
+        steerZone.addEventListener('pointermove', (e: PointerEvent) => {
+          if (activeSteerPointerId === null || e.pointerId !== activeSteerPointerId) return;
+          e.preventDefault();
+          applySteerAtClientX(e.clientX);
+        });
+        const onSteerEnd = (e: PointerEvent) => {
+          if (activeSteerPointerId !== null && e.pointerId === activeSteerPointerId) {
+            e.preventDefault();
+            releaseSteer();
+          }
+        };
+        steerZone.addEventListener('pointerup', onSteerEnd);
+        steerZone.addEventListener('pointercancel', onSteerEnd);
+        steerZone.addEventListener('lostpointercapture', () => {
+          if (activeSteerPointerId !== null) releaseSteer();
+        });
+      }
+
+      // Instant pointerdown GAS & DRIFT/BRAKE pedals with pointer capture for reliable multi-touch
+      const bindPedal = (id: string, control: 'gas' | 'brake') => {
+        const el = this.stageContainer.querySelector<HTMLElement>(`#${id}`);
+        if (!el) return;
+        let activeId: number | null = null;
+        el.addEventListener('pointerdown', (e: PointerEvent) => {
+          e.preventDefault();
+          activeId = e.pointerId;
+          try {
+            el.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore capture errors
+          }
           el.classList.add('pressed');
           this.actions.onTouchInput(control, true);
+        });
+        const onEnd = (e: PointerEvent) => {
+          if (activeId !== null && e.pointerId === activeId) {
+            e.preventDefault();
+            activeId = null;
+            el.classList.remove('pressed');
+            this.actions.onTouchInput(control, false);
+          }
         };
-        const up = (e: Event) => {
-          e.preventDefault();
-          el.classList.remove('pressed');
-          this.actions.onTouchInput(control, false);
-        };
-        el.addEventListener('pointerdown', down);
-        el.addEventListener('pointerup', up);
-        el.addEventListener('pointercancel', up);
-        el.addEventListener('pointerleave', up);
+        el.addEventListener('pointerup', onEnd);
+        el.addEventListener('pointercancel', onEnd);
+        el.addEventListener('lostpointercapture', () => {
+          if (activeId !== null) {
+            activeId = null;
+            el.classList.remove('pressed');
+            this.actions.onTouchInput(control, false);
+          }
+        });
       };
-      bindHold('tc-left', 'left');
-      bindHold('tc-right', 'right');
-      bindHold('tc-gas', 'gas');
-      bindHold('tc-brake', 'brake');
+      bindPedal('tc-gas', 'gas');
+      bindPedal('tc-brake', 'brake');
     }
   }
 

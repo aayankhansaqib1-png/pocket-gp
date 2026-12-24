@@ -483,7 +483,7 @@ body {
   background: rgba(255, 255, 255, 0.92);
   color: var(--ink);
   font-family: inherit;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
@@ -1049,26 +1049,41 @@ input[type='range'].tactile-range::-moz-range-thumb {
 
 .touch-left {
   position: fixed;
-  bottom: max(12px, env(safe-area-inset-bottom));
-  left: max(14px, env(safe-area-inset-left));
+  bottom: max(24px, env(safe-area-inset-bottom));
+  left: max(64px, env(safe-area-inset-left));
   display: flex;
   gap: 10px;
   pointer-events: auto;
+  touch-action: none;
+}
+
+.steer-slide-zone {
+  padding: 4px;
+  margin: -4px;
+  border-radius: 20px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.steer-pad {
+  pointer-events: none;
 }
 
 .touch-right {
   position: fixed;
-  bottom: max(12px, env(safe-area-inset-bottom));
-  right: max(14px, env(safe-area-inset-right));
+  bottom: max(24px, env(safe-area-inset-bottom));
+  right: max(28px, env(safe-area-inset-right));
   display: flex;
   align-items: flex-end;
   gap: 10px;
   pointer-events: auto;
+  touch-action: none;
 }
 
 .touch-btn {
-  width: 64px;
-  height: 58px;
+  width: 66px;
+  height: 60px;
   border-radius: 16px;
   border: 1.5px solid rgba(15, 23, 42, 0.16);
   background: rgba(255, 255, 255, 0.68);
@@ -1085,6 +1100,7 @@ input[type='range'].tactile-range::-moz-range-thumb {
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
   touch-action: none;
   user-select: none;
+  transition: transform 0.07s ease, background 0.08s ease, color 0.08s ease;
 }
 
 .touch-btn.pressed {
@@ -1161,12 +1177,12 @@ input[type='range'].tactile-range::-moz-range-thumb {
   gap: 18px;
 }
 
-/* Mobile Landscape & Touch HUD — 100% clear center screen, <10% top bar */
+/* Mobile Landscape & Touch HUD — 100% clear center screen, Dynamic Island & Home Bar safe areas */
 @media (max-width: 960px), (pointer: coarse) {
   .top-bar {
-    top: max(6px, env(safe-area-inset-top));
-    left: max(10px, env(safe-area-inset-left));
-    right: max(10px, env(safe-area-inset-right));
+    top: max(8px, env(safe-area-inset-top));
+    left: max(64px, env(safe-area-inset-left));
+    right: max(28px, env(safe-area-inset-right));
     gap: 6px;
   }
 
@@ -1231,8 +1247,8 @@ input[type='range'].tactile-range::-moz-range-thumb {
   .hud-speed-dock {
     left: auto;
     transform: none;
-    right: max(14px, env(safe-area-inset-right));
-    bottom: calc(max(12px, env(safe-area-inset-bottom)) + 76px);
+    right: max(28px, env(safe-area-inset-right));
+    bottom: calc(max(24px, env(safe-area-inset-bottom)) + 76px);
     min-width: 150px;
     padding: 5px 10px 6px;
     border-radius: 14px;
@@ -1299,15 +1315,15 @@ input[type='range'].tactile-range::-moz-range-thumb {
   }
 }
 
-/* Compact Mobile Landscape Lobby & 3D Setup Bay (Garage) — fits short viewports cleanly */
+/* Compact Mobile Landscape Lobby & 3D Setup Bay (Garage) — Dynamic Island safe areas + 16px anti-zoom inputs */
 @media (max-width: 960px), (max-height: 540px) {
   .lobby-wrap {
-    padding: 8px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+    padding: 8px max(28px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(64px, env(safe-area-inset-left));
   }
 
   .lobby-card {
-    width: min(310px, 45vw);
-    min-width: 248px;
+    width: min(300px, 44vw);
+    min-width: 244px;
     max-height: calc(100dvh - 16px);
     overflow-y: auto;
     padding: 12px 13px;
@@ -1342,9 +1358,10 @@ input[type='range'].tactile-range::-moz-range-thumb {
     margin-bottom: 3px;
   }
 
+  /* Strictly 16px font-size on inputs to prevent iPhone Safari auto-zoom on tap! */
   .lobby-card .text-input {
-    padding: 7px 10px;
-    font-size: 13px;
+    padding: 6px 10px;
+    font-size: 16px;
   }
 
   .lobby-card .swatches {
@@ -1357,8 +1374,8 @@ input[type='range'].tactile-range::-moz-range-thumb {
   }
 
   .lobby-card .join-row .text-input {
-    width: 88px;
-    font-size: 12.5px;
+    width: 92px;
+    font-size: 16px;
   }
 
   /* Compact Garage Top Bar Pills so top bar stays strictly under 42px */
@@ -1367,13 +1384,13 @@ input[type='range'].tactile-range::-moz-range-thumb {
     font-size: 12px;
   }
 
-  /* Anchor Garage card cleanly below top bar (top: 52px; bottom: 10px) — zero overlap with Mute/Lobby! */
+  /* Anchor Garage card cleanly below top bar (top: 52px; bottom: 10px) — zero overlap with Mute/Lobby/Dynamic Island! */
   .garage-wrap {
     top: 52px;
-    bottom: 10px;
+    bottom: max(12px, env(safe-area-inset-bottom));
     left: 0;
     right: 0;
-    padding: 0 max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+    padding: 0 max(28px, env(safe-area-inset-right)) 0 max(64px, env(safe-area-inset-left));
     align-items: stretch;
   }
 

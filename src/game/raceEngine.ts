@@ -14,7 +14,7 @@ import { TRACK_SCALE, type LoadedGameAssets, type TrackMarker } from './assets';
 import { KartRig } from './kartRig';
 import { KartPhysics } from './physics';
 import { computeDerivedStats, DEFAULT_TUNING } from './tuning';
-import { InputManager } from './input';
+import { InputManager, isIOSDevice } from './input';
 import { SoundEngine } from './audio';
 import { ParticlePool } from './particles';
 import type { FinishPayload } from '../net/multiplayer';
@@ -61,6 +61,8 @@ export class RaceEngine {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly sunLight: THREE.DirectionalLight;
+  private readonly isIOS: boolean;
+  private resizeDelayHandle: number | null = null;
 
   private readonly localRig: KartRig;
   private readonly physics = new KartPhysics();
@@ -137,15 +139,19 @@ export class RaceEngine {
     this.callbacks = callbacks;
     this.lastRespawnMarker = assets.startFinish;
 
-    // 1. Mobile-optimized WebGLRenderer (capped pixel ratio <= 1.5, NO heavy post-processing)
+    this.isIOS = isIOSDevice();
+
+    // 1. Mobile-optimized WebGLRenderer:
+    //    - On iOS WebKit: cap pixelRatio <= 1.25, disable MSAA & shadow maps for locked 60 FPS without thermal throttle
+    //    - On Desktop/Android: crisp antialias + soft shadow map with pixelRatio <= 1.5
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !this.isIOS,
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isIOS ? 1.25 : 1.5));
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.shadowMap.enabled = !this.isIOS;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
@@ -159,7 +165,7 @@ export class RaceEngine {
 
     this.camera = new THREE.PerspectiveCamera(
       BASE_RACE_FOV,
-      (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight),
+      window.innerWidth / Math.max(1, window.innerHeight),
       0.08,
       2000
     );
@@ -170,7 +176,7 @@ export class RaceEngine {
 
     this.sunLight = new THREE.DirectionalLight('#fff8eb', 2.0);
     this.sunLight.position.set(60, 95, 45);
-    this.sunLight.castShadow = true;
+    this.sunLight.castShadow = !this.isIOS;
     this.sunLight.shadow.mapSize.width = 1024;
     this.sunLight.shadow.mapSize.height = 1024;
     this.sunLight.shadow.camera.near = 10;
@@ -190,28 +196,68 @@ export class RaceEngine {
 
     this.localRig = new KartRig(assets.kartTemplate, this.localColor, false);
     this.localRig.applyTuningVisuals(this.derivedStats);
+
+    // Lightweight baked contact shadow under local kart when shadowMap is disabled on iOS
+    if (this.isIOS) {
+      const contactGeo = new THREE.CircleGeometry(1.15, 18);
+      contactGeo.rotateX(-Math.PI / 2);
+      contactGeo.scale(0.82, 1, 1.12);
+      const contactMat = new THREE.MeshBasicMaterial({
+        color: 0x0f172a,
+        transparent: true,
+        opacity: 0.28,
+        depthWrite: false,
+      });
+      const contactShadow = new THREE.Mesh(contactGeo, contactMat);
+      contactShadow.position.set(0, 0.025, 0.02);
+      this.localRig.root.add(contactShadow);
+    }
+
     this.scene.add(this.localRig.root);
 
     this.placeKartInShowcase();
     this.bindEvents();
+    // Run an initial delayed resize sync for iOS Home Screen PWA launch in landscape
+    if (this.isIOS) {
+      this.scheduleDelayedResize();
+    }
     this.loop();
   }
 
   private bindEvents(): void {
-    window.addEventListener('resize', this.onResize);
+    window.addEventListener('resize', this.onViewportResize);
+    window.addEventListener('orientationchange', this.onViewportResize);
+    window.visualViewport?.addEventListener('resize', this.onViewportResize);
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
   }
 
-  private onResize = (): void => {
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+  private applyRendererResize(): void {
+    const w = window.innerWidth || this.container.clientWidth || 1;
+    const h = Math.max(1, window.innerHeight || this.container.clientHeight || 1);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isIOS ? 1.25 : 1.5));
     this.renderer.setSize(w, h);
+  }
+
+  private scheduleDelayedResize(): void {
+    if (this.resizeDelayHandle !== null) {
+      window.clearTimeout(this.resizeDelayHandle);
+    }
+    this.resizeDelayHandle = window.setTimeout(() => {
+      this.resizeDelayHandle = null;
+      this.applyRendererResize();
+    }, 150);
+  }
+
+  private onViewportResize = (): void => {
+    this.applyRendererResize();
+    if (this.isIOS) {
+      this.scheduleDelayedResize();
+    }
   };
 
   private onPointerDown = (e: PointerEvent): void => {
@@ -623,27 +669,43 @@ export class RaceEngine {
       this.orbitYaw += dt * (this.phase === 'garage' ? 0.24 : 0.28);
     }
     const target = this.localRig.root.position;
-    const horiz = Math.cos(this.orbitPitch) * this.orbitDist;
-    const vert = Math.sin(this.orbitPitch) * this.orbitDist + 0.45;
+    const vw = window.innerWidth || this.container.clientWidth || 1;
+    const vh = Math.max(1, window.innerHeight || this.container.clientHeight || 1);
+    const aspect = vw / vh;
+    const isMobileLandscape = aspect > 1.5 && vw < 960;
+
+    // Give mobile landscape extra breathing room so full kart sits cleanly unclipped in the open right 60%
+    const effectiveDist =
+      isMobileLandscape && this.phase === 'lobby'
+        ? 4.45
+        : isMobileLandscape && this.phase === 'garage'
+          ? 4.15
+          : this.orbitDist;
+
+    const horiz = Math.cos(this.orbitPitch) * effectiveDist;
+    const vert = Math.sin(this.orbitPitch) * effectiveDist + (isMobileLandscape ? 0.42 : 0.45);
 
     // Frame the 3D kart cleanly beside the docked panel:
-    // - Lobby panel sits on LEFT -> shift look target left in screen space so kart sits proudly on the RIGHT!
-    // - Garage panel sits on RIGHT -> shift look target right in screen space so kart sits cleanly on the LEFT!
-    const wideScreen = (this.container.clientWidth || window.innerWidth) >= 720;
+    // - Lobby panel sits on LEFT -> shift look target left in screen space so kart sits proudly in open right 60%
+    // - Garage panel sits on RIGHT -> shift look target right in screen space so kart sits cleanly in open left 55%
+    const wideScreen = vw >= 600;
     const screenShift =
       !wideScreen || this.phase === 'podium'
         ? 0
         : this.phase === 'lobby'
-          ? -0.78
-          : 0.62;
+          ? isMobileLandscape
+            ? -1.05
+            : -0.78
+          : isMobileLandscape
+            ? 0.85
+            : 0.62;
 
-    // Camera right vector in XZ plane for current orbitYaw
     const camRightX = Math.cos(this.orbitYaw);
     const camRightZ = -Math.sin(this.orbitYaw);
 
     this.tmpVec2.set(
       target.x + camRightX * screenShift,
-      target.y + 0.50,
+      target.y + 0.48,
       target.z + camRightZ * screenShift
     );
     this.tmpVec.set(
@@ -659,8 +721,9 @@ export class RaceEngine {
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camLook);
 
-    if (Math.abs(this.camera.fov - 44) > 0.1) {
-      this.camera.fov += (44 - this.camera.fov) * (1 - Math.exp(-6 * dt));
+    const showcaseFov = isMobileLandscape ? 48 : 44;
+    if (Math.abs(this.camera.fov - showcaseFov) > 0.1) {
+      this.camera.fov += (showcaseFov - this.camera.fov) * (1 - Math.exp(-6 * dt));
       this.camera.updateProjectionMatrix();
     }
   }
@@ -961,7 +1024,12 @@ export class RaceEngine {
 
   public dispose(): void {
     cancelAnimationFrame(this.animFrameId);
-    window.removeEventListener('resize', this.onResize);
+    if (this.resizeDelayHandle !== null) {
+      window.clearTimeout(this.resizeDelayHandle);
+    }
+    window.removeEventListener('resize', this.onViewportResize);
+    window.removeEventListener('orientationchange', this.onViewportResize);
+    window.visualViewport?.removeEventListener('resize', this.onViewportResize);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
     this.input.dispose();
