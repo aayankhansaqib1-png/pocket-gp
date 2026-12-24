@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import type { DerivedPhysicsStats } from '../types';
+import { CockpitDashDisplay, type DashTelemetryState } from './cockpitDash';
 
 const FRONT_WHEEL_RADIUS = 0.165;
 const REAR_WHEEL_RADIUS = 0.185;
 const MAX_HEAD_YAW_RAD = THREE.MathUtils.degToRad(24);  // 24 deg look into apex
 const MAX_HEAD_ROLL_RAD = THREE.MathUtils.degToRad(5.5); // 5.5 deg subtle helmet lean
+const MAX_STEER_WHEEL_RAD = THREE.MathUtils.degToRad(35); // +-35 deg steering wheel rotation
 
 let sharedContactShadowTex: THREE.CanvasTexture | null = null;
 let sharedContactShadowGeo: THREE.PlaneGeometry | null = null;
@@ -108,12 +110,14 @@ export class KartRig {
 
   private paintMaterials: THREE.MeshStandardMaterial[] = [];
   private contactShadowMat: THREE.MeshBasicMaterial | null = null;
+  private cockpitDash: CockpitDashDisplay | null = null;
   private chassisBaseY = 0.34;
   private rearWingBaseY = 0.44;
   private steeringBaseX = -0.488692; // -28 deg in radians
 
   private wheelSpinFront = 0;
   private wheelSpinRear = 0;
+  private steerWheelRoll = 0;
   private headYaw = 0;
   private headRoll = 0;
   private nameplate: THREE.Sprite | null = null;
@@ -178,6 +182,12 @@ export class KartRig {
       const euler = new THREE.Euler().setFromQuaternion(this.steeringWheel.quaternion, 'XYZ');
       this.steeringBaseX = euler.x;
       this.steeringWheel.rotation.order = 'XYZ';
+
+      // Mount live self-lit 256x128 F1 telemetry screen ONLY on the local player's kart
+      if (!isRemote) {
+        this.cockpitDash = new CockpitDashDisplay();
+        this.steeringWheel.add(this.cockpitDash.mesh);
+      }
     }
     if (this.driverHead) {
       this.driverHead.rotation.order = 'YXZ';
@@ -216,6 +226,10 @@ export class KartRig {
     wheel.position.set(0, 0, 0);
     pivot.add(wheel);
     return pivot;
+  }
+
+  public updateDashDisplay(state: DashTelemetryState, nowMs: number): void {
+    this.cockpitDash?.update(state, nowMs);
   }
 
   public setColor(hex: string): void {
@@ -306,13 +320,15 @@ export class KartRig {
     if (this.wheelRL) this.wheelRL.rotation.x = this.wheelSpinRear;
     if (this.wheelRR) this.wheelRR.rotation.x = this.wheelSpinRear;
 
+    const turnNorm = THREE.MathUtils.clamp(steerRad / 0.36, -1, 1);
+
     if (this.steeringWheel) {
-      this.steeringWheel.rotation.set(this.steeringBaseX, 0, steerRad * 2.1, 'XYZ');
+      const targetWheelRoll = turnNorm * MAX_STEER_WHEEL_RAD;
+      this.steerWheelRoll += (targetWheelRoll - this.steerWheelRoll) * (1 - Math.exp(-16.0 * dt));
+      this.steeringWheel.rotation.set(this.steeringBaseX, 0, this.steerWheelRoll, 'XYZ');
     }
 
     if (this.driverHead) {
-      // Normalize steerRad (max ~0.44 rad) into [-1, 1] turn intent
-      const turnNorm = THREE.MathUtils.clamp(steerRad / 0.36, -1, 1);
       const targetYaw = turnNorm * MAX_HEAD_YAW_RAD;
       // Positive rotation.z tilts local +Y toward -X (leaning helmet inward on left turns!)
       const targetRoll = turnNorm * MAX_HEAD_ROLL_RAD;
@@ -380,6 +396,7 @@ export class KartRig {
   public dispose(): void {
     for (const m of this.paintMaterials) m.dispose();
     this.contactShadowMat?.dispose();
+    this.cockpitDash?.dispose();
     if (this.nameplate) {
       const mat = this.nameplate.material as THREE.SpriteMaterial;
       mat.map?.dispose();

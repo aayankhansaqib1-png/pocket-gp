@@ -914,7 +914,7 @@ export class RaceEngine {
       this.phase === 'quali_results' ||
       this.phase === 'podium'
     ) {
-      this.updateShowcaseOrPodium(dt);
+      this.updateShowcaseOrPodium(dt, now);
     } else if (this.phase === 'qualifying' || this.phase === 'countdown' || this.phase === 'racing') {
       this.updateRacing(dt, now);
     }
@@ -983,7 +983,19 @@ export class RaceEngine {
     this.renderer.autoClear = true;
   }
 
-  private updateShowcaseOrPodium(dt: number): void {
+  private updateShowcaseOrPodium(dt: number, nowMs: number): void {
+    // Keep cockpit digital telemetry display alive with subtle glowing idle readout in Lobby & 3D Setup Bay
+    this.localRig.updateDashDisplay(
+      {
+        speedKmh: 0,
+        gearLabel: 'N',
+        rpmRatio: 0.09 + Math.sin(nowMs * 0.004) * 0.025,
+        rpmValue: 2500 + Math.round(Math.sin(nowMs * 0.0055) * 90),
+        isIdleMode: true,
+      },
+      nowMs
+    );
+
     if (!this.isDraggingOrbit) {
       this.orbitYaw += dt * (this.phase === 'garage' ? 0.24 : 0.28);
     }
@@ -1102,6 +1114,19 @@ export class RaceEngine {
       out.chassisRollRad
     );
     this.localRig.updateKinematics(out.forwardSpeedMs, out.steerAngleRad, dt);
+
+    // Update local 3D steering-wheel telemetry display (~20 Hz throttled inside CockpitDashDisplay)
+    const dashGear = controlsLocked && controls.throttle < 0.05 ? 'N' : out.gearLabel;
+    this.localRig.updateDashDisplay(
+      {
+        speedKmh: out.speedKmh,
+        gearLabel: dashGear,
+        rpmRatio: out.rpmRatio,
+        rpmValue: out.rpmValue,
+        isIdleMode: false,
+      },
+      nowMs
+    );
 
     // Sync 5-speed gearbox shifts, engine RPM & serrated *brrrrrt* kerb / rough off-track rumble into Web Audio!
     if (out.shiftEvent) {
