@@ -1760,3 +1760,405 @@ input[type='range'].tactile-range::-moz-range-thumb {
 .lb-row-me {
   background: rgba(14, 95, 216, 0.08);
 }
+
+/* Session Format Segmented Toggle in Lobby */
+.format-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.07);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+.format-opt {
+  border: none;
+  background: transparent;
+  padding: 7px 8px;
+  border-radius: 9px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--ink-muted);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.format-opt.active {
+  background: #ffffff;
+  color: var(--gp-blue);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.10);
+}
+
+/* Virtual F1 Rear-View Mirror Cutout Frame (transparent center lets WebGL scissor pass show through) */
+.mirror-bezel {
+  position: fixed;
+  top: max(72px, calc(env(safe-area-inset-top) + 64px));
+  left: 50%;
+  transform: translateX(-50%);
+  width: 224px;
+  height: 62px;
+  border-radius: 14px;
+  border: 2.5px solid rgba(15, 23, 42, 0.86);
+  box-shadow:
+    0 8px 22px rgba(15, 23, 42, 0.22),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+  background: transparent;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.mirror-tag {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  color: #f8fafc;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+}
+
+/* Left Awareness Stack: 2D Track Minimap + Collapsible Live Broadcast Timing Tower */
+.hud-left-stack {
+  position: fixed;
+  top: max(76px, calc(env(safe-area-inset-top) + 66px));
+  left: max(14px, env(safe-area-inset-left));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 21;
+}
+
+.hud-minimap-wrap {
+  width: 150px;
+  height: 150px;
+  padding: 5px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.68);
+  pointer-events: none;
+}
+
+.hud-minimap {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Monoposto / F1 Live Broadcast Timing Tower */
+.timing-tower {
+  width: 176px;
+  border-radius: 14px;
+  padding: 6px 7px;
+  background: rgba(255, 255, 255, 0.78);
+  pointer-events: auto;
+}
+
+.timing-tower.collapsed {
+  width: auto;
+}
+
+.timing-tower.collapsed .tower-body {
+  display: none;
+}
+
+.tower-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  padding: 2px 3px 4px;
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.timing-tower.collapsed .tower-head {
+  padding-bottom: 2px;
+}
+
+.tower-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tower-row {
+  display: grid;
+  grid-template-columns: 16px 4px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 5px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.56);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.tower-row-me {
+  background: rgba(14, 95, 216, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(14, 95, 216, 0.25);
+}
+
+.tower-pos {
+  font-size: 10.5px;
+  font-weight: 900;
+  text-align: right;
+  color: var(--ink-muted);
+}
+
+.tower-stripe {
+  width: 4px;
+  height: 13px;
+  border-radius: 999px;
+}
+
+.tower-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tower-gap {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--ink-muted);
+}
+
+.hud-quali-skip-btn {
+  height: 36px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+/* Rear Proximity Radar Arrows (bottom-center) */
+.proximity-bar {
+  position: fixed;
+  bottom: max(22px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  pointer-events: none;
+  z-index: 24;
+}
+
+.prox-arrow {
+  font-size: 22px;
+  font-weight: 900;
+  line-height: 1;
+  opacity: 0;
+  transform: scale(0.85);
+  transition: opacity 0.12s ease, transform 0.12s ease, color 0.12s ease;
+  text-shadow: 0 2px 10px rgba(15, 23, 42, 0.28);
+}
+
+.prox-arrow.prox-center {
+  font-size: 24px;
+}
+
+.prox-arrow[data-level='amber'] {
+  opacity: 0.92;
+  color: #f59e0b;
+  transform: scale(1.04);
+}
+
+.prox-arrow[data-level='red'] {
+  opacity: 1;
+  color: #ef4444;
+  transform: scale(1.18);
+  animation: proxPulse 0.42s ease-in-out infinite alternate;
+}
+
+@keyframes proxPulse {
+  from { opacity: 0.68; transform: scale(1.08); }
+  to { opacity: 1; transform: scale(1.24); }
+}
+
+/* Monoposto-Style Qualifying Classification Modal */
+.quali-modal {
+  position: relative;
+  width: min(560px, 94vw);
+  max-height: 88dvh;
+  overflow-y: auto;
+  border-radius: var(--radius-lg);
+  padding: 20px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.quali-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quali-modal-title {
+  font-size: 22px;
+  font-weight: 900;
+  font-style: italic;
+  text-transform: uppercase;
+  letter-spacing: -0.025em;
+  margin-top: 6px;
+}
+
+.quali-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quali-row {
+  display: grid;
+  grid-template-columns: 36px 6px 1fr auto 74px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.74);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  font-size: 13.5px;
+}
+
+.quali-row-pole {
+  background: rgba(217, 119, 6, 0.10);
+  border-color: rgba(217, 119, 6, 0.28);
+}
+
+.quali-row-me {
+  box-shadow: inset 0 0 0 1.5px rgba(14, 95, 216, 0.35);
+}
+
+.quali-pos {
+  font-weight: 900;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.quali-bar {
+  width: 6px;
+  height: 22px;
+  border-radius: 999px;
+}
+
+.quali-driver {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quali-time {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.quali-delta {
+  font-size: 12px;
+  font-weight: 800;
+  text-align: right;
+  color: var(--ink-muted);
+}
+
+.quali-pole-tag {
+  color: #b45309;
+}
+
+/* Mobile Landscape Adjustments for Minimap, Rear-View Mirror, Timing Tower & Proximity Arrows */
+@media (max-width: 960px), (pointer: coarse) {
+  .mirror-bezel {
+    top: max(46px, calc(env(safe-area-inset-top) + 40px));
+    width: 146px;
+    height: 40px;
+    border-radius: 10px;
+    border-width: 2px;
+  }
+
+  .mirror-tag {
+    font-size: 7px;
+    top: -7px;
+    padding: 0 5px;
+  }
+
+  .hud-left-stack {
+    top: max(48px, calc(env(safe-area-inset-top) + 42px));
+    left: max(64px, env(safe-area-inset-left));
+    gap: 5px;
+  }
+
+  .hud-minimap-wrap {
+    width: 104px;
+    height: 104px;
+    padding: 3px;
+    border-radius: 12px;
+  }
+
+  .timing-tower {
+    width: 136px;
+    padding: 4px 5px;
+    border-radius: 10px;
+  }
+
+  .tower-head {
+    font-size: 8.5px;
+    padding: 1px 2px 3px;
+  }
+
+  .tower-row {
+    grid-template-columns: 13px 3px 1fr auto;
+    gap: 4px;
+    padding: 2px 4px;
+    font-size: 9.5px;
+  }
+
+  .tower-pos,
+  .tower-gap {
+    font-size: 9px;
+  }
+
+  .tower-stripe {
+    width: 3px;
+    height: 10px;
+  }
+
+  .hud-quali-skip-btn {
+    height: 32px;
+    padding: 0 9px;
+    font-size: 11px;
+  }
+
+  .proximity-bar {
+    bottom: max(18px, env(safe-area-inset-bottom));
+    gap: 20px;
+  }
+
+  .prox-arrow {
+    font-size: 19px;
+  }
+
+  .format-opt {
+    padding: 5px 6px;
+    font-size: 11px;
+  }
+}

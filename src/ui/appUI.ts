@@ -1,16 +1,23 @@
 import {
   KART_COLOR_PRESETS,
+  QUALI_RESULTS_DELAY_SEC,
   type ChatMessage,
   type GamePhase,
   type HudSnapshot,
   type LeaderboardRow,
+  type MinimapRacer,
   type PlayerMeta,
+  type ProximityAlert,
+  type QualiStanding,
   type RaceResult,
   type RoomToastEvent,
+  type SessionFormat,
+  type TimingTowerEntry,
   type TuningConfig,
 } from '../types';
 import { computeDerivedStats, TUNING_PRESETS } from '../game/tuning';
 import { isIOSDevice, isTouchDevice } from '../game/input';
+import type { MinimapTrackData } from '../game/assets';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -20,6 +27,7 @@ interface BeforeInstallPromptEvent extends Event {
 export interface AppUIActions {
   onNameChange: (name: string) => void;
   onColorChange: (hex: string) => void;
+  onSessionFormatChange: (format: SessionFormat) => void;
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
   onStartSolo: () => void;
@@ -28,8 +36,11 @@ export interface AppUIActions {
   onTuningChange: (tuning: TuningConfig) => void;
   onToggleReady: () => void;
   onHostSkipGarage: () => void;
+  onHostFinishQuali: () => void;
+  onHostToGrid: () => void;
   onRespawn: () => void;
   onCycleCamera: () => void;
+  onToggleMirror: () => boolean;
   onToggleMute: () => boolean;
   onSendChat: (text: string) => void;
   onTouchInput: (control: 'left' | 'right' | 'gas' | 'brake', pressed: boolean) => void;
@@ -77,11 +88,23 @@ export class AppUI {
   private kartColor: string = KART_COLOR_PRESETS[0].hex;
   private players: PlayerMeta[] = [];
   private tuning: TuningConfig = { rideHeight: 50, rearWing: 50, finalDrive: 50, tirePressure: 50 };
+  private sessionFormat: SessionFormat = 'quali_race';
   private garageSecondsLeft = 90;
+  private qualiStandings: QualiStanding[] = [];
+  private qualiResultsSecondsLeft = QUALI_RESULTS_DELAY_SEC;
   private muted = false;
+  private mirrorEnabled = true;
+  private towerCollapsed = false;
+  private lastTowerKey = '';
   private connectionStatus = 'Ready';
   private joinCodeInput = '';
   private copyFeedback = false;
+
+  // Minimap cached offscreen track path + coordinate mapping
+  private minimapTrack: MinimapTrackData | null = null;
+  private minimapBaseCanvas: HTMLCanvasElement | null = null;
+  private minimapBaseSize = 0;
+  private minimapMap = { scale: 1, offsetX: 0, offsetY: 0, minX: 0, minZ: 0 };
 
   // Podium & Leaderboard state
   private roomResults: RaceResult[] = [];
@@ -95,6 +118,7 @@ export class AppUI {
     pos?: HTMLElement | null;
     lap?: HTMLElement | null;
     sectors?: HTMLElement | null;
+    qualiTimer?: HTMLElement | null;
     timer?: HTMLElement | null;
     bestLap?: HTMLElement | null;
     speed?: HTMLElement | null;
@@ -106,6 +130,12 @@ export class AppUI {
     countdownBox?: HTMLElement | null;
     flashBox?: HTMLElement | null;
     camToast?: HTMLElement | null;
+    mirrorBezel?: HTMLElement | null;
+    minimapCanvas?: HTMLCanvasElement | null;
+    timingBody?: HTMLElement | null;
+    proxLeft?: HTMLElement | null;
+    proxCenter?: HTMLElement | null;
+    proxRight?: HTMLElement | null;
   } = {};
 
   private loadingOverlay: HTMLElement;
@@ -300,7 +330,7 @@ export class AppUI {
         this.unreadChatCount = Math.min(99, this.unreadChatCount + 1);
         this.syncChatBadge();
       }
-      if (this.phase === 'countdown' || this.phase === 'racing') {
+      if (this.phase === 'qualifying' || this.phase === 'countdown' || this.phase === 'racing') {
         this.spawnFloatingChatPreview(msg);
       }
     }
@@ -430,6 +460,30 @@ export class AppUI {
     this.loadingOverlay.style.display = 'none';
   }
 
+  public setMinimapTrack(track: MinimapTrackData): void {
+    this.minimapTrack = track;
+    this.minimapBaseCanvas = null;
+    this.minimapBaseSize = 0;
+  }
+
+  public getMirrorBezelRect(): DOMRect | null {
+    if (!this.mirrorEnabled) return null;
+    if (this.phase !== 'qualifying' && this.phase !== 'countdown' && this.phase !== 'racing') {
+      return null;
+    }
+    const el = this.hudEls.mirrorBezel;
+    if (!el || el.style.display === 'none') return null;
+    return el.getBoundingClientRect();
+  }
+
+  public updateQualiResultsTimer(secondsLeft: number): void {
+    this.qualiResultsSecondsLeft = secondsLeft;
+    const el = this.stageContainer.querySelector('#quali-countdown-sec');
+    if (el) {
+      el.textContent = `Grid in ${secondsLeft}s`;
+    }
+  }
+
   public setState(patch: Partial<{
     phase: GamePhase;
     inRoom: boolean;
@@ -440,7 +494,10 @@ export class AppUI {
     kartColor: string;
     players: PlayerMeta[];
     tuning: TuningConfig;
+    sessionFormat: SessionFormat;
     garageSecondsLeft: number;
+    qualiStandings: QualiStanding[];
+    qualiResultsSecondsLeft: number;
     connectionStatus: string;
     roomResults: RaceResult[];
   }>): void {
@@ -455,11 +512,23 @@ export class AppUI {
       return;
     }
 
+    if (this.phase === 'qualifying') {
+      if (prevPhase !== 'qualifying') {
+        this.render();
+      }
+      return;
+    }
+
     // Avoid tearing down race HUD or garage sliders unnecessarily
     if (this.phase === 'racing' || this.phase === 'countdown') {
       if (prevPhase !== 'racing' && prevPhase !== 'countdown') {
         this.render();
       }
+      return;
+    }
+
+    if (this.phase === 'quali_results' && prevPhase === 'quali_results') {
+      this.updateQualiResultsTimer(this.qualiResultsSecondsLeft);
       return;
     }
 
@@ -470,7 +539,7 @@ export class AppUI {
     }
 
     if (this.phase === 'lobby' && prevPhase === 'lobby' && prevInRoom === this.inRoom && !this.inRoom) {
-      // Only update swatch selection highlight so typing in the name input never loses focus
+      // Only update swatch & format selection highlight so typing in the name input never loses focus
       this.patchLobbyQuick();
       return;
     }
@@ -498,6 +567,10 @@ export class AppUI {
     this.stageContainer.querySelectorAll('.swatch').forEach((el) => {
       const hex = (el as HTMLElement).dataset.hex;
       el.classList.toggle('active', hex === this.kartColor);
+    });
+    this.stageContainer.querySelectorAll('.format-opt').forEach((el) => {
+      const fmt = (el as HTMLElement).dataset.format;
+      el.classList.toggle('active', fmt === this.sessionFormat);
     });
   }
 
@@ -540,13 +613,19 @@ export class AppUI {
   }
 
   public updateHud(hud: HudSnapshot): void {
-    if (this.phase !== 'racing' && this.phase !== 'countdown') return;
+    if (this.phase !== 'qualifying' && this.phase !== 'racing' && this.phase !== 'countdown') return;
 
     if (this.hudEls.pos) {
       this.hudEls.pos.textContent = `${ordinal(hud.position)} / ${hud.totalRacers}`;
     }
     if (this.hudEls.lap) {
       this.hudEls.lap.textContent = `${hud.lap} / ${hud.totalLaps}`;
+    }
+    if (this.hudEls.qualiTimer && hud.phase === 'qualifying') {
+      const m = Math.floor(hud.qualiSecondsLeft / 60);
+      const s = hud.qualiSecondsLeft % 60;
+      this.hudEls.qualiTimer.textContent = `${m}:${String(s).padStart(2, '0')}`;
+      this.hudEls.qualiTimer.style.color = hud.qualiSecondsLeft <= 15 ? '#dc2626' : '#0f172a';
     }
     if (this.hudEls.sectors) {
       const dots = this.hudEls.sectors.children;
@@ -617,6 +696,174 @@ export class AppUI {
         this.hudEls.camToast.style.display = 'none';
       }
     }
+
+    // Update 2D Track Minimap, Rear Proximity Arrows, & Live Broadcast Timing Tower
+    this.drawMinimap(hud.minimapRacers);
+    this.updateProximityArrows(hud.proximity);
+    this.updateTimingTower(hud.timingTower);
+  }
+
+  private ensureMinimapBase(pixelSize: number): void {
+    if (!this.minimapTrack) return;
+    if (this.minimapBaseCanvas && this.minimapBaseSize === pixelSize) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = pixelSize;
+    canvas.height = pixelSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const t = this.minimapTrack;
+    const pad = Math.round(pixelSize * 0.13);
+    const spanX = Math.max(1, t.maxX - t.minX);
+    const spanZ = Math.max(1, t.maxZ - t.minZ);
+    const avail = pixelSize - pad * 2;
+    const scale = Math.min(avail / spanX, avail / spanZ);
+    const offsetX = pad + (avail - spanX * scale) * 0.5;
+    const offsetY = pad + (avail - spanZ * scale) * 0.5;
+
+    this.minimapMap = { scale, offsetX, offsetY, minX: t.minX, minZ: t.minZ };
+
+    const toPx = (x: number, z: number): [number, number] => [
+      offsetX + (x - t.minX) * scale,
+      offsetY + (z - t.minZ) * scale,
+    ];
+
+    if (t.points.length >= 3) {
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      // Crisp dark track outline
+      ctx.beginPath();
+      t.points.forEach((pt, idx) => {
+        const [px, py] = toPx(pt.x, pt.z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.58)';
+      ctx.lineWidth = Math.max(6, pixelSize * 0.058);
+      ctx.stroke();
+
+      // Lighter asphalt inner ribbon
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = Math.max(3.5, pixelSize * 0.032);
+      ctx.stroke();
+    }
+
+    // Subtle Start/Finish line perpendicular tick
+    const [sfx, sfy] = toPx(t.startFinish.x, t.startFinish.z);
+    const tick = Math.max(5.5, pixelSize * 0.052);
+    ctx.beginPath();
+    ctx.moveTo(sfx - t.startFinish.nx * tick, sfy - t.startFinish.nz * tick);
+    ctx.lineTo(sfx + t.startFinish.nx * tick, sfy + t.startFinish.nz * tick);
+    ctx.strokeStyle = '#dc2626';
+    ctx.lineWidth = Math.max(2.4, pixelSize * 0.02);
+    ctx.stroke();
+
+    this.minimapBaseCanvas = canvas;
+    this.minimapBaseSize = pixelSize;
+  }
+
+  private drawMinimap(racers: MinimapRacer[]): void {
+    const canvas = this.hudEls.minimapCanvas;
+    if (!canvas || !this.minimapTrack) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssSize = canvas.clientWidth || 104;
+    const pixelSize = Math.max(64, Math.round(cssSize * dpr));
+    if (canvas.width !== pixelSize || canvas.height !== pixelSize) {
+      canvas.width = pixelSize;
+      canvas.height = pixelSize;
+    }
+
+    this.ensureMinimapBase(pixelSize);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, pixelSize, pixelSize);
+    if (this.minimapBaseCanvas) {
+      ctx.drawImage(this.minimapBaseCanvas, 0, 0);
+    }
+
+    const { scale, offsetX, offsetY, minX, minZ } = this.minimapMap;
+    const dotR = Math.max(3.8, pixelSize * 0.034);
+
+    // Draw remote cars first so local player chevron always sits crisp on top
+    for (const r of racers) {
+      if (r.isLocal) continue;
+      const px = offsetX + (r.x - minX) * scale;
+      const py = offsetY + (r.z - minZ) * scale;
+      ctx.beginPath();
+      ctx.arc(px, py, dotR, 0, Math.PI * 2);
+      ctx.fillStyle = r.color;
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.5, pixelSize * 0.013);
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+    }
+
+    const local = racers.find((r) => r.isLocal);
+    if (local) {
+      const px = offsetX + (local.x - minX) * scale;
+      const py = offsetY + (local.z - minZ) * scale;
+      // Forward vector in world XZ is (-sin(yaw), -cos(yaw))
+      const angle = Math.atan2(-Math.cos(local.yaw), -Math.sin(local.yaw));
+      const sz = Math.max(6.2, pixelSize * 0.056);
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(angle);
+      ctx.beginPath();
+      ctx.moveTo(sz * 1.15, 0);
+      ctx.lineTo(-sz * 0.85, -sz * 0.72);
+      ctx.lineTo(-sz * 0.42, 0);
+      ctx.lineTo(-sz * 0.85, sz * 0.72);
+      ctx.closePath();
+      ctx.fillStyle = local.color;
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.8, pixelSize * 0.016);
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private updateProximityArrows(prox: ProximityAlert): void {
+    if (this.hudEls.proxLeft) this.hudEls.proxLeft.dataset.level = prox.left;
+    if (this.hudEls.proxCenter) this.hudEls.proxCenter.dataset.level = prox.center;
+    if (this.hudEls.proxRight) this.hudEls.proxRight.dataset.level = prox.right;
+  }
+
+  private updateTimingTower(entries: TimingTowerEntry[]): void {
+    const body = this.hudEls.timingBody;
+    if (!body || this.towerCollapsed) return;
+
+    const isCompact = this.touchMode || window.innerWidth <= 960;
+    let visible = entries;
+    if (isCompact && entries.length > 4) {
+      const top4 = entries.slice(0, 4);
+      const localInTop = top4.some((e) => e.isLocal);
+      const localEntry = entries.find((e) => e.isLocal);
+      visible = localInTop || !localEntry ? top4 : [...entries.slice(0, 3), localEntry];
+    }
+
+    const key = visible.map((e) => `${e.position}:${e.playerId}:${e.gapText}`).join('|');
+    if (key === this.lastTowerKey) return;
+    this.lastTowerKey = key;
+
+    body.innerHTML = visible
+      .map((e) => {
+        const shortName = e.name.length > 9 ? `${e.name.slice(0, 8)}…` : e.name;
+        return `
+          <div class="tower-row ${e.isLocal ? 'tower-row-me' : ''}">
+            <span class="tower-pos mono">${e.position}</span>
+            <span class="tower-stripe" style="background:${escapeHtml(e.color)}"></span>
+            <span class="tower-name">${escapeHtml(shortName)}</span>
+            <span class="tower-gap mono">${escapeHtml(e.gapText)}</span>
+          </div>
+        `;
+      })
+      .join('');
   }
 
   public async refreshLeaderboard(): Promise<void> {
@@ -672,11 +919,17 @@ export class AppUI {
       this.renderLobby();
     } else if (this.phase === 'garage') {
       this.renderGarage();
-    } else if (this.phase === 'countdown' || this.phase === 'racing') {
+    } else if (this.phase === 'qualifying' || this.phase === 'countdown' || this.phase === 'racing') {
       this.renderRaceHud();
+    } else if (this.phase === 'quali_results') {
+      this.renderQualiResults();
     } else if (this.phase === 'podium') {
       this.renderPodium();
     }
+  }
+
+  private mirrorIconSvg(): string {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="10" rx="3.5"></rect><path d="M12 16v3"></path><path d="M9 19h6"></path></svg>`;
   }
 
   private speakerIconSvg(muted: boolean): string {
@@ -891,6 +1144,14 @@ export class AppUI {
               </div>
             </div>
 
+            <div>
+              <span class="field-label">Session Format</span>
+              <div class="format-toggle" role="group" aria-label="Session Format">
+                <button type="button" class="format-opt ${this.sessionFormat === 'quick' ? 'active' : ''}" data-format="quick">Quick Race</button>
+                <button type="button" class="format-opt ${this.sessionFormat === 'quali_race' ? 'active' : ''}" data-format="quali_race">Qualifying + Race</button>
+              </div>
+            </div>
+
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:2px;">
               <button id="btn-solo" class="btn btn-primary">
                 Solo Practice
@@ -944,6 +1205,21 @@ export class AppUI {
               </div>
             </div>
 
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+                <span class="field-label" style="margin:0;">Session Format</span>
+                ${!isHost ? `<span class="badge badge-blue">${this.sessionFormat === 'quali_race' ? 'Quali + Race' : 'Quick Race'}</span>` : ''}
+              </div>
+              ${
+                isHost
+                  ? `<div class="format-toggle" role="group" aria-label="Session Format">
+                      <button type="button" class="format-opt ${this.sessionFormat === 'quick' ? 'active' : ''}" data-format="quick">Quick Race</button>
+                      <button type="button" class="format-opt ${this.sessionFormat === 'quali_race' ? 'active' : ''}" data-format="quali_race">Qualifying + Race</button>
+                    </div>`
+                  : ''
+              }
+            </div>
+
             <div style="display:flex;gap:8px;margin-top:4px;">
               <button id="btn-leave-room" class="btn btn-secondary">Leave</button>
               ${
@@ -976,6 +1252,15 @@ export class AppUI {
         const hex = (btn as HTMLElement).dataset.hex ?? KART_COLOR_PRESETS[0].hex;
         this.kartColor = hex;
         this.actions.onColorChange(hex);
+        this.patchLobbyQuick();
+      });
+    });
+
+    this.stageContainer.querySelectorAll('.format-opt').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fmt = ((btn as HTMLElement).dataset.format as SessionFormat) ?? 'quali_race';
+        this.sessionFormat = fmt;
+        this.actions.onSessionFormatChange(fmt);
         this.patchLobbyQuick();
       });
     });
@@ -1144,7 +1429,15 @@ export class AppUI {
             ${
               isHost
                 ? `<button id="btn-skip-garage" class="btn btn-primary" style="flex:1;">
-                    ${this.isSolo ? 'Start 3-Lap Race →' : 'Skip / Ready All →'}
+                    ${
+                      this.sessionFormat === 'quali_race'
+                        ? this.isSolo
+                          ? 'Start Qualifying →'
+                          : 'Skip / Start Quali →'
+                        : this.isSolo
+                          ? 'Start 3-Lap Race →'
+                          : 'Skip / Ready All →'
+                    }
                    </button>`
                 : ''
             }
@@ -1207,16 +1500,21 @@ export class AppUI {
   }
 
   private renderRaceHud(): void {
+    const isQuali = this.phase === 'qualifying';
+    const me = this.players.find((p) => p.id === this.localId);
+    const isHost = this.isSolo || (me?.isHost ?? true);
+    this.lastTowerKey = '';
+
     this.stageContainer.innerHTML = `
       <div class="top-bar">
         <div class="hud-top-left">
           <div class="glass hud-stat">
-            <span class="hud-stat-label">Pos</span>
+            <span class="hud-stat-label">${isQuali ? 'Quali' : 'Pos'}</span>
             <span id="hud-pos" class="hud-stat-val mono">1st / 1</span>
           </div>
           <div class="glass hud-stat">
-            <span class="hud-stat-label">Lap</span>
-            <span id="hud-lap" class="hud-stat-val mono">1 / 3</span>
+            <span class="hud-stat-label">${isQuali ? 'Timed' : 'Lap'}</span>
+            <span id="hud-lap" class="hud-stat-val mono">1 / ${isQuali ? 2 : 3}</span>
             <div id="hud-sectors" class="sector-dots">
               <span class="sector-dot"></span>
               <span class="sector-dot"></span>
@@ -1226,6 +1524,14 @@ export class AppUI {
               <span class="sector-dot"></span>
             </div>
           </div>
+          ${
+            isQuali
+              ? `<div class="glass hud-stat hud-quali-pill">
+                  <span class="hud-stat-label">Session</span>
+                  <span id="hud-quali-timer" class="hud-stat-val mono">1:30</span>
+                </div>`
+              : ''
+          }
         </div>
 
         <div class="hud-top-center">
@@ -1237,7 +1543,13 @@ export class AppUI {
         </div>
 
         <div class="hud-top-right">
+          ${
+            isQuali && isHost
+              ? `<button id="btn-quali-skip" class="btn btn-primary hud-quali-skip-btn" title="End Qualifying & Go to Grid">Grid →</button>`
+              : ''
+          }
           ${this.chatButtonHtml()}
+          <button id="btn-hud-mirror" class="icon-btn ${this.mirrorEnabled ? '' : 'muted'}" title="Toggle Rear-View Mirror" aria-label="Toggle Rear-View Mirror">${this.mirrorIconSvg()}</button>
           <button id="btn-hud-camera" class="icon-btn" title="Switch Camera View (C)" aria-label="Switch Camera View">${this.cameraIconSvg()}</button>
           <button id="btn-hud-respawn" class="icon-btn" title="Respawn at Last Checkpoint (R)" aria-label="Respawn">${this.respawnIconSvg()}</button>
           ${this.fullscreenButtonHtml()}
@@ -1246,10 +1558,36 @@ export class AppUI {
         </div>
       </div>
 
+      <!-- Virtual F1 Rear-View Mirror transparent cutout frame -->
+      <div id="hud-mirror-bezel" class="mirror-bezel" style="display:${this.mirrorEnabled ? 'block' : 'none'};" aria-hidden="true">
+        <span class="mirror-tag">REAR</span>
+      </div>
+
+      <!-- Left Awareness Stack: 2D Track Minimap + Collapsible Monoposto Timing Tower -->
+      <div class="hud-left-stack">
+        <div class="glass hud-minimap-wrap">
+          <canvas id="hud-minimap" class="hud-minimap"></canvas>
+        </div>
+        <div id="hud-timing-tower" class="glass timing-tower ${this.towerCollapsed ? 'collapsed' : ''}">
+          <button id="btn-tower-toggle" class="tower-head" type="button" title="Toggle Timing Tower">
+            <span>${isQuali ? 'QUALIFYING' : 'TIMING'}</span>
+            <span id="tower-chevron">${this.towerCollapsed ? '▸' : '▾'}</span>
+          </button>
+          <div id="hud-timing-body" class="tower-body"></div>
+        </div>
+      </div>
+
       <div class="countdown-center">
         <div id="hud-countdown" style="display:none;flex-direction:column;align-items:center;gap:8px;"></div>
         <div id="hud-cam-toast" class="camera-toast glass-strong" style="display:none;"></div>
         <div id="hud-flash" class="flash-pill glass-strong" style="display:none;"></div>
+      </div>
+
+      <!-- Rear Proximity Radar Arrows (lights amber/red when rival is within 14m behind/alongside) -->
+      <div class="proximity-bar" aria-hidden="true">
+        <span id="hud-prox-left" class="prox-arrow" data-level="none">↙</span>
+        <span id="hud-prox-center" class="prox-arrow prox-center" data-level="none">▼</span>
+        <span id="hud-prox-right" class="prox-arrow" data-level="none">↘</span>
       </div>
 
       <div class="glass hud-speed-dock">
@@ -1307,6 +1645,7 @@ export class AppUI {
       pos: this.stageContainer.querySelector<HTMLElement>('#hud-pos'),
       lap: this.stageContainer.querySelector<HTMLElement>('#hud-lap'),
       sectors: this.stageContainer.querySelector<HTMLElement>('#hud-sectors'),
+      qualiTimer: this.stageContainer.querySelector<HTMLElement>('#hud-quali-timer'),
       timer: this.stageContainer.querySelector<HTMLElement>('#hud-timer'),
       bestLap: this.stageContainer.querySelector<HTMLElement>('#hud-best'),
       speed: this.stageContainer.querySelector<HTMLElement>('#hud-speed'),
@@ -1318,6 +1657,12 @@ export class AppUI {
       countdownBox: this.stageContainer.querySelector<HTMLElement>('#hud-countdown'),
       flashBox: this.stageContainer.querySelector<HTMLElement>('#hud-flash'),
       camToast: this.stageContainer.querySelector<HTMLElement>('#hud-cam-toast'),
+      mirrorBezel: this.stageContainer.querySelector<HTMLElement>('#hud-mirror-bezel'),
+      minimapCanvas: this.stageContainer.querySelector<HTMLCanvasElement>('#hud-minimap'),
+      timingBody: this.stageContainer.querySelector<HTMLElement>('#hud-timing-body'),
+      proxLeft: this.stageContainer.querySelector<HTMLElement>('#hud-prox-left'),
+      proxCenter: this.stageContainer.querySelector<HTMLElement>('#hud-prox-center'),
+      proxRight: this.stageContainer.querySelector<HTMLElement>('#hud-prox-right'),
     };
 
     this.bindMuteButton();
@@ -1325,6 +1670,25 @@ export class AppUI {
     this.bindChatButton();
     this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
       void this.handleInstallClick();
+    });
+    this.stageContainer.querySelector('#btn-hud-mirror')?.addEventListener('click', () => {
+      this.mirrorEnabled = this.actions.onToggleMirror();
+      const btn = this.stageContainer.querySelector('#btn-hud-mirror');
+      btn?.classList.toggle('muted', !this.mirrorEnabled);
+      if (this.hudEls.mirrorBezel) {
+        this.hudEls.mirrorBezel.style.display = this.mirrorEnabled ? 'block' : 'none';
+      }
+    });
+    this.stageContainer.querySelector('#btn-tower-toggle')?.addEventListener('click', () => {
+      this.towerCollapsed = !this.towerCollapsed;
+      const tower = this.stageContainer.querySelector('#hud-timing-tower');
+      const chev = this.stageContainer.querySelector('#tower-chevron');
+      tower?.classList.toggle('collapsed', this.towerCollapsed);
+      if (chev) chev.textContent = this.towerCollapsed ? '▸' : '▾';
+      this.lastTowerKey = '';
+    });
+    this.stageContainer.querySelector('#btn-quali-skip')?.addEventListener('click', () => {
+      this.actions.onHostFinishQuali();
     });
     this.stageContainer.querySelector('#btn-hud-camera')?.addEventListener('click', () => {
       this.actions.onCycleCamera();
@@ -1428,6 +1792,75 @@ export class AppUI {
       bindPedal('tc-gas', 'gas');
       bindPedal('tc-brake', 'brake');
     }
+  }
+
+  private renderQualiResults(): void {
+    const me = this.players.find((p) => p.id === this.localId);
+    const isHost = this.isSolo || (me?.isHost ?? true);
+
+    this.stageContainer.innerHTML = `
+      <div class="podium-wrap">
+        <div class="glass-strong quali-modal">
+          <div class="livery-stripe"></div>
+          <div class="quali-modal-head">
+            <div>
+              <div class="brand-pill">QUALIFYING CLASSIFICATION · STARTING GRID</div>
+              <h1 class="quali-modal-title">STARTING GRID</h1>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span id="quali-countdown-sec" class="badge badge-blue mono" style="font-size:12px;padding:6px 11px;">
+                Grid in ${this.qualiResultsSecondsLeft}s
+              </span>
+              ${this.chatButtonHtml()}
+              ${this.muteButtonHtml()}
+            </div>
+          </div>
+
+          <div class="quali-list">
+            ${this.qualiStandings
+              .map((s) => {
+                const lapText = s.bestLapMs > 0 ? formatTimeMs(s.bestLapMs) : 'NO TIME';
+                const deltaText =
+                  s.position === 1
+                    ? s.bestLapMs > 0
+                      ? 'POLE'
+                      : 'P1'
+                    : s.bestLapMs > 0 && s.deltaToPoleMs > 0
+                      ? `+${(s.deltaToPoleMs / 1000).toFixed(2)}s`
+                      : s.bestLapMs > 0
+                        ? '+0.00s'
+                        : '--';
+                return `
+                <div class="quali-row ${s.isLocal ? 'quali-row-me' : ''} ${s.position === 1 ? 'quali-row-pole' : ''}">
+                  <span class="quali-pos mono">P${s.position}</span>
+                  <span class="quali-bar" style="background:${escapeHtml(s.color)}"></span>
+                  <span class="quali-driver">
+                    <strong>${escapeHtml(s.name)}</strong>
+                    ${s.isLocal ? '<span class="badge badge-blue" style="margin-left:6px;">YOU</span>' : ''}
+                  </span>
+                  <span class="quali-time mono">${lapText}</span>
+                  <span class="quali-delta mono ${s.position === 1 ? 'quali-pole-tag' : ''}">${deltaText}</span>
+                </div>`;
+              })
+              .join('')}
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:10px;align-items:center;">
+            ${
+              isHost
+                ? `<button id="btn-quali-to-grid" class="btn btn-primary">To Grid →</button>`
+                : `<span style="font-size:12.5px;font-weight:700;color:#475569;">Forming starting grid...</span>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bindMuteButton();
+    this.bindChatButton();
+    this.stageContainer.querySelector('#btn-quali-to-grid')?.addEventListener('click', () => {
+      this.actions.onHostToGrid();
+    });
   }
 
   private renderPodium(): void {

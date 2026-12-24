@@ -1,4 +1,13 @@
-export type GamePhase = 'lobby' | 'garage' | 'countdown' | 'racing' | 'podium';
+export type GamePhase =
+  | 'lobby'
+  | 'garage'
+  | 'qualifying'
+  | 'quali_results'
+  | 'countdown'
+  | 'racing'
+  | 'podium';
+
+export type SessionFormat = 'quick' | 'quali_race';
 
 export type CameraMode = 'chase' | 'close' | 'fpp' | 'tcam';
 
@@ -136,7 +145,44 @@ export interface LeaderboardRow {
   created_at?: string;
 }
 
+export interface QualiStanding {
+  playerId: string;
+  name: string;
+  color: string;
+  position: number;
+  bestLapMs: number; // 0 = no timed lap yet
+  completedLaps: number;
+  deltaToPoleMs: number;
+  isLocal: boolean;
+}
+
+export interface TimingTowerEntry {
+  playerId: string;
+  name: string;
+  color: string;
+  position: number;
+  /** 'LEADER', '+0.42s', '0:41.82', or '--:--' */
+  gapText: string;
+  isLocal: boolean;
+}
+
+export interface MinimapRacer {
+  id: string;
+  x: number;
+  z: number;
+  yaw: number;
+  color: string;
+  isLocal: boolean;
+}
+
+export interface ProximityAlert {
+  left: 'none' | 'amber' | 'red';
+  center: 'none' | 'amber' | 'red';
+  right: 'none' | 'amber' | 'red';
+}
+
 export interface HudSnapshot {
+  phase: GamePhase;
   speedKmh: number;
   /** Active gear label: '1'..'5' or 'R' */
   gearLabel: string;
@@ -146,6 +192,7 @@ export interface HudSnapshot {
   rpmValue: number;
   lap: number;
   totalLaps: number;
+  qualiSecondsLeft: number;
   position: number;
   totalRacers: number;
   raceTimeMs: number;
@@ -159,6 +206,9 @@ export interface HudSnapshot {
   checkpointFlash: string | null;
   cameraMode: CameraMode;
   cameraToast: string | null;
+  minimapRacers: MinimapRacer[];
+  proximity: ProximityAlert;
+  timingTower: TimingTowerEntry[];
 }
 
 export const KART_COLOR_PRESETS = [
@@ -175,4 +225,7 @@ export const KART_COLOR_PRESETS = [
 ] as const;
 
 export const TOTAL_LAPS = 3;
+export const QUALI_TARGET_LAPS = 2;
+export const QUALI_DURATION_SEC = 90;
+export const QUALI_RESULTS_DELAY_SEC = 6;
 export const GARAGE_DURATION_SEC = 90;

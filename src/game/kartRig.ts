@@ -6,6 +6,82 @@ const REAR_WHEEL_RADIUS = 0.185;
 const MAX_HEAD_YAW_RAD = THREE.MathUtils.degToRad(24);  // 24 deg look into apex
 const MAX_HEAD_ROLL_RAD = THREE.MathUtils.degToRad(5.5); // 5.5 deg subtle helmet lean
 
+let sharedContactShadowTex: THREE.CanvasTexture | null = null;
+let sharedContactShadowGeo: THREE.PlaneGeometry | null = null;
+
+/**
+ * Generates ONE shared high-contrast procedural contact shadow texture (256x256):
+ * - Soft dark elliptical underbody AO shadow (rgba(0,0,0,0.82) core fading smoothly to transparent)
+ * - 4 tighter dark oval shadow patches positioned directly beneath each slick tire!
+ */
+function getSharedContactShadowResources(): {
+  texture: THREE.CanvasTexture;
+  geometry: THREE.PlaneGeometry;
+} {
+  if (sharedContactShadowTex && sharedContactShadowGeo) {
+    return { texture: sharedContactShadowTex, geometry: sharedContactShadowGeo };
+  }
+
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  if (ctx) {
+    ctx.clearRect(0, 0, size, size);
+
+    // 1. Main chassis & undertray elliptical AO shadow (rgba(0,0,0,0.82) core -> transparent edge)
+    ctx.save();
+    ctx.translate(size * 0.5, size * 0.52);
+    ctx.scale(0.76, 1.0);
+    const bodyGrad = ctx.createRadialGradient(0, 0, size * 0.08, 0, 0, size * 0.44);
+    bodyGrad.addColorStop(0.0, 'rgba(0, 0, 0, 0.82)');
+    bodyGrad.addColorStop(0.45, 'rgba(0, 0, 0, 0.58)');
+    bodyGrad.addColorStop(0.78, 'rgba(0, 0, 0, 0.22)');
+    bodyGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, size * 0.44, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 2. Four tighter dark oval contact patches directly beneath FL, FR, RL, RR tires
+    // Plane footprint is 1.84m wide (X: -0.92..+0.92) x 2.66m long (Z: -1.33..+1.33)
+    const toU = (wx: number) => ((wx + 0.92) / 1.84) * size;
+    const toV = (wz: number) => ((wz + 1.33) / 2.66) * size;
+
+    const tirePatches: [number, number, number, number][] = [
+      [-0.58, -0.68, 22, 34], // wheel_FL
+      [0.58, -0.68, 22, 34],  // wheel_FR
+      [-0.61, 0.66, 28, 38],  // wheel_RL
+      [0.61, 0.66, 28, 38],   // wheel_RR
+    ];
+
+    for (const [wx, wz, rx, ry] of tirePatches) {
+      ctx.save();
+      ctx.translate(toU(wx), toV(wz));
+      ctx.scale(1, ry / rx);
+      const tGrad = ctx.createRadialGradient(0, 0, rx * 0.12, 0, 0, rx);
+      tGrad.addColorStop(0.0, 'rgba(0, 0, 0, 0.86)');
+      tGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0.52)');
+      tGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+      ctx.fillStyle = tGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  sharedContactShadowTex = new THREE.CanvasTexture(canvas);
+  sharedContactShadowTex.colorSpace = THREE.SRGBColorSpace;
+  sharedContactShadowGeo = new THREE.PlaneGeometry(1.84, 2.66);
+  sharedContactShadowGeo.rotateX(-Math.PI / 2);
+
+  return { texture: sharedContactShadowTex, geometry: sharedContactShadowGeo };
+}
+
 /**
  * Wraps a cloned kart.glb instance with animation handles for:
  * - chassis ride height (moves parented driver_body + driver_head automatically!)
@@ -31,6 +107,7 @@ export class KartRig {
   private wheelRR: THREE.Object3D | null = null;
 
   private paintMaterials: THREE.MeshStandardMaterial[] = [];
+  private contactShadowMat: THREE.MeshBasicMaterial | null = null;
   private chassisBaseY = 0.34;
   private rearWingBaseY = 0.44;
   private steeringBaseX = -0.488692; // -28 deg in radians
@@ -109,6 +186,22 @@ export class KartRig {
     // Wrap front wheels in Y-axis steering pivots at their exact hub positions
     this.steerPivotFL = this.wrapWheelInSteerPivot(this.wheelFL);
     this.steerPivotFR = this.wrapWheelInSteerPivot(this.wheelFR);
+
+    // High-contrast grounded procedural Contact Shadow (0.025m above road, zero Z-fighting, 60 FPS on iOS!)
+    const { texture, geometry } = getSharedContactShadowResources();
+    this.contactShadowMat = new THREE.MeshBasicMaterial({
+      map: texture,
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const shadowMesh = new THREE.Mesh(geometry, this.contactShadowMat);
+    shadowMesh.name = 'kart_contact_shadow';
+    shadowMesh.position.set(0, 0.025, 0);
+    shadowMesh.renderOrder = 2;
+    this.root.add(shadowMesh);
 
     this.setColor(colorHex);
   }
@@ -286,6 +379,7 @@ export class KartRig {
 
   public dispose(): void {
     for (const m of this.paintMaterials) m.dispose();
+    this.contactShadowMat?.dispose();
     if (this.nameplate) {
       const mat = this.nameplate.material as THREE.SpriteMaterial;
       mat.map?.dispose();

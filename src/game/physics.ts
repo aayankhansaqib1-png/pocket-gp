@@ -89,7 +89,6 @@ export class KartPhysics {
 
   public placeAtMarker(marker: TrackMarker): void {
     this.position.copy(marker.position);
-    this.position.y += 0.05;
     this.lastGroundY = this.position.y;
     this.velocity.set(0, 0, 0);
     this.yaw = marker.yaw;
@@ -373,10 +372,11 @@ export class KartPhysics {
     const roadHits = this.raycaster.intersectObject(roadCollider, false);
     if (roadHits.length > 0) {
       const hit = roadHits[0];
-      const targetY = hit.point.y + 0.018;
+      // Snap visual tire bottoms flush to asphalt (0.0m hover gap) so the kart looks planted on the road
+      const targetY = hit.point.y;
       bumpDeltaY = Math.abs(targetY - this.lastGroundY);
       this.lastGroundY = targetY;
-      this.position.y += (targetY - this.position.y) * Math.min(1, safeDt * 26.0);
+      this.position.y += (targetY - this.position.y) * Math.min(1, safeDt * 30.0);
 
       if (hit.face) {
         this.tmpNormal.copy(hit.face.normal).applyMatrix3(roadNormalMatrix).normalize();

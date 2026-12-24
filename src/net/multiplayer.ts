@@ -4,6 +4,7 @@ import type {
   GamePhase,
   PlayerMeta,
   RoomToastEvent,
+  SessionFormat,
   TelemetryPacket,
   TuningConfig,
 } from '../types';
@@ -12,8 +13,21 @@ import { isSupabaseConfigured, supabase } from './supabase';
 
 export interface PhaseChangePayload {
   phase: GamePhase;
+  sessionFormat?: SessionFormat;
   garageEndsAt?: number;
+  qualiEndsAt?: number;
+  qualiResultsEndsAt?: number;
+  gridOrder?: string[];
   raceStartAt?: number;
+}
+
+export interface QualiLapPayload {
+  id: string;
+  name: string;
+  color: string;
+  bestLapMs: number;
+  completedLaps: number;
+  sectors?: number[];
 }
 
 export interface FinishPayload {
@@ -44,6 +58,7 @@ export interface MultiplayerCallbacks {
   onPhaseChange: (payload: PhaseChangePayload) => void;
   onTelemetry: (packet: TelemetryPacket) => void;
   onRemoteFinish: (payload: FinishPayload) => void;
+  onQualiLap: (payload: QualiLapPayload) => void;
   onChatMessage: (message: ChatMessage) => void;
   onRoomToast: (event: RoomToastEvent) => void;
   onStatusChange: (status: 'offline' | 'connecting' | 'connected' | 'error', detail?: string) => void;
@@ -247,6 +262,12 @@ export class MultiplayerManager {
     ch.on('broadcast', { event: 'finish' }, ({ payload }) => {
       if (payload) {
         this.callbacks.onRemoteFinish(payload as FinishPayload);
+      }
+    });
+
+    ch.on('broadcast', { event: 'quali_lap' }, ({ payload }) => {
+      if (payload) {
+        this.callbacks.onQualiLap(payload as QualiLapPayload);
       }
     });
 
@@ -499,6 +520,38 @@ export class MultiplayerManager {
         payload,
       });
     }
+  }
+
+  public async broadcastQualiLap(payload: QualiLapPayload): Promise<void> {
+    if (this.channel && !this.isSolo) {
+      await this.channel.send({
+        type: 'broadcast',
+        event: 'quali_lap',
+        payload,
+      });
+    }
+  }
+
+  /**
+   * Assigns every player's Starting Grid spawnIndex strictly in Qualifying classification order
+   * (P1 -> spawnIndex 0 Pole Position, P2 -> spawnIndex 1, ...).
+   */
+  public applyGridOrder(gridOrder: string[]): void {
+    if (!gridOrder || gridOrder.length === 0) return;
+    const rankMap = new Map<string, number>();
+    gridOrder.forEach((id, idx) => rankMap.set(id, idx));
+
+    let nextExtra = gridOrder.length;
+    for (const p of this.players) {
+      const slot = rankMap.has(p.id) ? (rankMap.get(p.id) as number) : nextExtra++;
+      p.spawnIndex = slot % 12;
+      const kp = this.knownPlayers.get(p.id);
+      if (kp) kp.spawnIndex = p.spawnIndex;
+      if (p.id === this.localId) {
+        this.localPlayer.spawnIndex = p.spawnIndex;
+      }
+    }
+    this.callbacks.onPlayersChange(this.players);
   }
 
   private async teardownChannelOnly(): Promise<void> {

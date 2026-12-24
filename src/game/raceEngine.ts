@@ -1,23 +1,28 @@
 import * as THREE from 'three';
 import {
   CAMERA_MODE_LABELS,
+  QUALI_TARGET_LAPS,
   TOTAL_LAPS,
   type CameraMode,
   type GamePhase,
   type HudSnapshot,
+  type MinimapRacer,
   type PlayerMeta,
+  type ProximityAlert,
+  type QualiStanding,
   type RaceResult,
   type TelemetryPacket,
+  type TimingTowerEntry,
   type TuningConfig,
 } from '../types';
 import { TRACK_SCALE, type LoadedGameAssets, type TrackMarker } from './assets';
 import { KartRig } from './kartRig';
 import { KartPhysics } from './physics';
 import { computeDerivedStats, DEFAULT_TUNING } from './tuning';
-import { InputManager, isIOSDevice } from './input';
+import { InputManager, isIOSDevice, isTouchDevice } from './input';
 import { SoundEngine } from './audio';
 import { ParticlePool } from './particles';
-import type { FinishPayload } from '../net/multiplayer';
+import type { FinishPayload, QualiLapPayload } from '../net/multiplayer';
 
 interface RemoteRacer {
   id: string;
@@ -35,13 +40,17 @@ interface RemoteRacer {
   finished: boolean;
   finishMs: number;
   bestLapMs: number;
+  qualiBestMs: number;
+  qualiLaps: number;
   lastSeenAt: number;
 }
 
 export interface RaceEngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
   onLocalFinish: (result: { totalTimeMs: number; bestLapMs: number; results: RaceResult[] }) => void;
+  onLocalQualiLap?: (payload: QualiLapPayload) => void;
   onSendTelemetry: (packet: TelemetryPacket) => void;
+  getMirrorBezelRect?: () => DOMRect | null;
 }
 
 const POINTS_TABLE = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
@@ -62,7 +71,18 @@ export class RaceEngine {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly sunLight: THREE.DirectionalLight;
   private readonly isIOS: boolean;
+  private readonly isMobile: boolean;
   private resizeDelayHandle: number | null = null;
+
+  // Virtual F1 Rear-View Mirror (rendered to a lightweight 200x56 RT & blitted mirrored with zero readPixels!)
+  private readonly mirrorCamera: THREE.PerspectiveCamera;
+  private readonly mirrorTarget: THREE.WebGLRenderTarget;
+  private readonly mirrorHudScene: THREE.Scene;
+  private readonly mirrorHudCamera: THREE.OrthographicCamera;
+  private readonly mirrorQuadGeo: THREE.PlaneGeometry;
+  private readonly mirrorQuadMat: THREE.MeshBasicMaterial;
+  private mirrorEnabled = true;
+  private mirrorFrameCounter = 0;
 
   private readonly localRig: KartRig;
   private readonly physics = new KartPhysics();
@@ -70,6 +90,14 @@ export class RaceEngine {
 
   private readonly remotes = new Map<string, RemoteRacer>();
   private readonly remoteFinishTimes = new Map<string, FinishPayload>();
+  private readonly remoteQualiTimes = new Map<string, QualiLapPayload>();
+
+  // Qualifying session state
+  private qualiEndsAtMs = 0;
+  private qualiCompletedLaps = 0;
+  private qualiBestLapMs: number | null = null;
+  private qualiLastSectorStartMs = 0;
+  private qualiSectorTimesMs: number[] = [];
 
   private phase: GamePhase = 'lobby';
   private localId = 'local';
@@ -124,6 +152,11 @@ export class RaceEngine {
   private readonly tmpQuatCam = new THREE.Quaternion();
   private readonly tmpQuatLook = new THREE.Quaternion();
   private readonly tmpEulerCam = new THREE.Euler();
+  private readonly tmpMirrorFwd = new THREE.Vector3();
+  private readonly tmpMirrorLook = new THREE.Vector3();
+  private readonly tmpProxFwd = new THREE.Vector3();
+  private readonly tmpProxRight = new THREE.Vector3();
+  private readonly tmpProxRel = new THREE.Vector3();
 
   private animFrameId = 0;
   private lastFrameTime = performance.now();
@@ -131,8 +164,8 @@ export class RaceEngine {
   private emitDustAccum = 0;
   private lastKerbVibrateMs = 0;
 
-  // Garage showcase pose on sunlit scaled Main Straight pit apron in front of Pit Building & Gantry
-  private readonly garageShowcasePos = new THREE.Vector3(0, 0.02, 16 * TRACK_SCALE.z);
+  // Garage showcase pose on sunlit scaled Main Straight pit apron (Y = 0.0 flush with asphalt!)
+  private readonly garageShowcasePos = new THREE.Vector3(0, 0.0, 16 * TRACK_SCALE.z);
 
   constructor(container: HTMLElement, assets: LoadedGameAssets, callbacks: RaceEngineCallbacks) {
     this.container = container;
@@ -141,6 +174,7 @@ export class RaceEngine {
     this.lastRespawnMarker = assets.startFinish;
 
     this.isIOS = isIOSDevice();
+    this.isMobile = this.isIOS || isTouchDevice();
 
     // 1. Mobile-optimized WebGLRenderer:
     //    - On iOS WebKit: cap pixelRatio <= 1.25, disable MSAA & shadow maps for locked 60 FPS without thermal throttle
@@ -171,6 +205,30 @@ export class RaceEngine {
       2000
     );
 
+    // Lightweight F1 Rear-View Mirror setup (200x56 RT + horizontally flipped UV HUD quad — zero readPixels!)
+    this.mirrorCamera = new THREE.PerspectiveCamera(58, 200 / 56, 0.25, 110);
+    this.mirrorTarget = new THREE.WebGLRenderTarget(200, 56, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.mirrorHudScene = new THREE.Scene();
+    this.mirrorHudCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.mirrorQuadGeo = new THREE.PlaneGeometry(2, 2);
+    const uvAttr = this.mirrorQuadGeo.attributes.uv;
+    for (let i = 0; i < uvAttr.count; i++) {
+      uvAttr.setX(i, 1 - uvAttr.getX(i));
+    }
+    uvAttr.needsUpdate = true;
+    this.mirrorQuadMat = new THREE.MeshBasicMaterial({
+      map: this.mirrorTarget.texture,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.mirrorHudScene.add(new THREE.Mesh(this.mirrorQuadGeo, this.mirrorQuadMat));
+
     // 3. Crisp daylight lighting (HemisphereLight + one optimized DirectionalLight)
     const hemi = new THREE.HemisphereLight('#f0f7ff', '#6b8e58', 1.15);
     this.scene.add(hemi);
@@ -197,23 +255,6 @@ export class RaceEngine {
 
     this.localRig = new KartRig(assets.kartTemplate, this.localColor, false);
     this.localRig.applyTuningVisuals(this.derivedStats);
-
-    // Lightweight baked contact shadow under local kart when shadowMap is disabled on iOS
-    if (this.isIOS) {
-      const contactGeo = new THREE.CircleGeometry(1.15, 18);
-      contactGeo.rotateX(-Math.PI / 2);
-      contactGeo.scale(0.82, 1, 1.12);
-      const contactMat = new THREE.MeshBasicMaterial({
-        color: 0x0f172a,
-        transparent: true,
-        opacity: 0.28,
-        depthWrite: false,
-      });
-      const contactShadow = new THREE.Mesh(contactGeo, contactMat);
-      contactShadow.position.set(0, 0.025, 0.02);
-      this.localRig.root.add(contactShadow);
-    }
-
     this.scene.add(this.localRig.root);
 
     this.placeKartInShowcase();
@@ -297,7 +338,7 @@ export class RaceEngine {
     this.localRig.applyTuningVisuals(this.derivedStats);
   }
 
-  public setPhase(next: GamePhase, spawnIndex = 0): void {
+  public setPhase(next: GamePhase, spawnIndex = 0, qualiEndsAtMs = 0): void {
     this.phase = next;
 
     if (next === 'lobby' || next === 'garage') {
@@ -306,6 +347,13 @@ export class RaceEngine {
       this.placeKartInShowcase();
       this.orbitDist = next === 'garage' ? 3.55 : 3.75;
       this.orbitPitch = next === 'garage' ? 0.24 : 0.26;
+    } else if (next === 'qualifying') {
+      this.beginQualifyingSession(spawnIndex, qualiEndsAtMs);
+    } else if (next === 'quali_results') {
+      this.sound.updateDriving(false, 0, 0, 0, 0, 0, false);
+      this.localRig.setDriverHeadVisible(true);
+      this.orbitDist = 3.9;
+      this.orbitPitch = 0.25;
     } else if (next === 'countdown') {
       this.beginRaceCountdown(spawnIndex);
     } else if (next === 'podium') {
@@ -314,6 +362,21 @@ export class RaceEngine {
       this.orbitDist = 4.1;
       this.orbitPitch = 0.26;
     }
+
+    const showRemotes =
+      next === 'qualifying' || next === 'countdown' || next === 'racing' || next === 'podium';
+    for (const rem of this.remotes.values()) {
+      rem.rig.root.visible = showRemotes;
+    }
+  }
+
+  public toggleMirror(): boolean {
+    this.mirrorEnabled = !this.mirrorEnabled;
+    return this.mirrorEnabled;
+  }
+
+  public isMirrorEnabled(): boolean {
+    return this.mirrorEnabled;
   }
 
   public cycleCameraMode(): CameraMode {
@@ -326,7 +389,7 @@ export class RaceEngine {
   }
 
   private applyCameraModeVisibility(): void {
-    const inRaceView = this.phase === 'countdown' || this.phase === 'racing';
+    const inRaceView = this.phase === 'qualifying' || this.phase === 'countdown' || this.phase === 'racing';
     // CRITICAL: Hide local driver_head ONLY while actively in FPP Helmet Cam so it never clips!
     this.localRig.setDriverHeadVisible(!(inRaceView && this.cameraMode === 'fpp'));
   }
@@ -338,6 +401,54 @@ export class RaceEngine {
     this.localRig.updateKinematics(0, 0.14, 0.016);
     this.camPos.set(3.2, 1.35, this.garageShowcasePos.z + 3.2);
     this.camLook.set(0, 0.55, this.garageShowcasePos.z);
+  }
+
+  private beginQualifyingSession(spawnIndex: number, qualiEndsAtMs: number): void {
+    const spawns = this.assets.spawns;
+    const slot = spawns[spawnIndex % Math.max(1, spawns.length)] ?? this.assets.startFinish;
+    this.physics.placeAtMarker(slot);
+    this.lastRespawnMarker = slot;
+    this.lastSpeedNorm = 0;
+    this.camSwing = 0;
+
+    this.localRig.root.position.copy(this.physics.position);
+    this.localRig.root.quaternion.copy(this.physics.quaternion);
+    this.localRig.applyTuningVisuals(this.derivedStats);
+    this.localRig.updateKinematics(0, 0, 0.1);
+
+    this.currentLap = 1;
+    this.nextCpIndex = 0;
+    this.bestLapMs = null;
+    this.localFinished = false;
+    this.localFinishTotalMs = 0;
+    this.qualiEndsAtMs = qualiEndsAtMs;
+    this.qualiCompletedLaps = 0;
+    this.qualiBestLapMs = null;
+    this.qualiSectorTimesMs = [];
+    this.remoteQualiTimes.clear();
+    for (const rem of this.remotes.values()) {
+      rem.qualiBestMs = 0;
+      rem.qualiLaps = 0;
+    }
+
+    const nowMs = performance.now();
+    this.raceStartTimeMs = nowMs;
+    this.lapStartTimeMs = nowMs;
+    this.qualiLastSectorStartMs = nowMs;
+    this.countdownTimer = 0;
+    this.countdownValue = null;
+    this.goBannerTimer = 0;
+    this.checkpointFlash = 'QUALIFYING — SET FASTEST LAP!';
+    this.checkpointFlashTimer = 2.2;
+
+    this.applyCameraModeVisibility();
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.physics.quaternion);
+    this.camPos.copy(this.physics.position).addScaledVector(fwd, -5.6);
+    this.camPos.y += 2.45;
+    this.camLook.copy(this.physics.position).addScaledVector(fwd, 5.5);
+    this.camLook.y += 0.72;
+    this.camera.fov = BASE_RACE_FOV;
+    this.camera.updateProjectionMatrix();
   }
 
   private beginRaceCountdown(spawnIndex: number): void {
@@ -416,6 +527,8 @@ export class RaceEngine {
           finished: false,
           finishMs: 0,
           bestLapMs: 0,
+          qualiBestMs: 0,
+          qualiLaps: 0,
           lastSeenAt: performance.now(),
         };
         this.remotes.set(p.id, rem);
@@ -425,7 +538,11 @@ export class RaceEngine {
         rem.rig.setColor(p.color);
         rem.rig.setNameplate(p.name, p.color);
       }
-      rem.rig.root.visible = this.phase === 'countdown' || this.phase === 'racing' || this.phase === 'podium';
+      rem.rig.root.visible =
+      this.phase === 'qualifying' ||
+      this.phase === 'countdown' ||
+      this.phase === 'racing' ||
+      this.phase === 'podium';
     }
   }
 
@@ -454,6 +571,8 @@ export class RaceEngine {
         finished: pkt.fin,
         finishMs: pkt.finMs,
         bestLapMs: pkt.bestMs,
+        qualiBestMs: 0,
+        qualiLaps: 0,
         lastSeenAt: performance.now(),
       };
       this.remotes.set(pkt.id, rem);
@@ -472,7 +591,11 @@ export class RaceEngine {
       rem.lastSeenAt = performance.now();
     }
 
-    rem.rig.root.visible = this.phase === 'countdown' || this.phase === 'racing' || this.phase === 'podium';
+    rem.rig.root.visible =
+      this.phase === 'qualifying' ||
+      this.phase === 'countdown' ||
+      this.phase === 'racing' ||
+      this.phase === 'podium';
     const remStats = computeDerivedStats({
       rideHeight: pkt.rh,
       rearWing: pkt.rw,
@@ -490,6 +613,86 @@ export class RaceEngine {
       rem.finishMs = payload.totalTimeMs;
       rem.bestLapMs = payload.bestLapMs;
     }
+  }
+
+  public recordRemoteQualiLap(payload: QualiLapPayload): void {
+    if (payload.id === this.localId) return;
+    const prev = this.remoteQualiTimes.get(payload.id);
+    const best =
+      prev && prev.bestLapMs > 0 && payload.bestLapMs > 0
+        ? Math.min(prev.bestLapMs, payload.bestLapMs)
+        : payload.bestLapMs > 0
+          ? payload.bestLapMs
+          : prev?.bestLapMs ?? 0;
+    const merged: QualiLapPayload = {
+      ...payload,
+      bestLapMs: best,
+      completedLaps: Math.max(prev?.completedLaps ?? 0, payload.completedLaps),
+    };
+    this.remoteQualiTimes.set(payload.id, merged);
+    const rem = this.remotes.get(payload.id);
+    if (rem) {
+      rem.qualiBestMs = merged.bestLapMs;
+      rem.qualiLaps = merged.completedLaps;
+    }
+  }
+
+  public haveAllDriversFinishedQuali(): boolean {
+    if (this.qualiCompletedLaps < QUALI_TARGET_LAPS) return false;
+    for (const rem of this.remotes.values()) {
+      const q = this.remoteQualiTimes.get(rem.id);
+      const laps = Math.max(rem.qualiLaps, q?.completedLaps ?? 0);
+      if (laps < QUALI_TARGET_LAPS) return false;
+    }
+    return true;
+  }
+
+  public getQualiStandings(): QualiStanding[] {
+    const list: QualiStanding[] = [
+      {
+        playerId: this.localId,
+        name: this.localName,
+        color: this.localColor,
+        position: 1,
+        bestLapMs: this.qualiBestLapMs ?? 0,
+        completedLaps: this.qualiCompletedLaps,
+        deltaToPoleMs: 0,
+        isLocal: true,
+      },
+    ];
+
+    for (const rem of this.remotes.values()) {
+      const q = this.remoteQualiTimes.get(rem.id);
+      const best = Math.max(0, q?.bestLapMs ?? rem.qualiBestMs);
+      const laps = Math.max(rem.qualiLaps, q?.completedLaps ?? 0);
+      list.push({
+        playerId: rem.id,
+        name: rem.name,
+        color: rem.color,
+        position: 1,
+        bestLapMs: best,
+        completedLaps: laps,
+        deltaToPoleMs: 0,
+        isLocal: false,
+      });
+    }
+
+    list.sort((a, b) => {
+      const aHas = a.bestLapMs > 0;
+      const bHas = b.bestLapMs > 0;
+      if (aHas && bHas) return a.bestLapMs - b.bestLapMs;
+      if (aHas) return -1;
+      if (bHas) return 1;
+      if (b.completedLaps !== a.completedLaps) return b.completedLaps - a.completedLaps;
+      return a.name.localeCompare(b.name);
+    });
+
+    const poleMs = list[0]?.bestLapMs ?? 0;
+    list.forEach((s, idx) => {
+      s.position = idx + 1;
+      s.deltaToPoleMs = poleMs > 0 && s.bestLapMs > 0 ? Math.max(0, s.bestLapMs - poleMs) : 0;
+    });
+    return list;
   }
 
   public getLiveResults(): RaceResult[] {
@@ -570,7 +773,7 @@ export class RaceEngine {
   }
 
   private checkOrderedCheckpoints(nowMs: number): void {
-    if (this.localFinished) return;
+    if (this.phase === 'racing' && this.localFinished) return;
     const cps = this.assets.checkpoints;
     const pos = this.physics.position;
 
@@ -585,6 +788,10 @@ export class RaceEngine {
       const dz = pos.z - target.position.z;
       if (dx * dx + dz * dz < cpRadius * cpRadius) {
         this.lastRespawnMarker = target;
+        if (this.phase === 'qualifying') {
+          this.qualiSectorTimesMs[this.nextCpIndex] = Math.round(nowMs - this.qualiLastSectorStartMs);
+          this.qualiLastSectorStartMs = nowMs;
+        }
         this.nextCpIndex++;
         this.sound.playCheckpointChime(false);
         this.checkpointFlash = `SECTOR ${this.nextCpIndex}/${cps.length}`;
@@ -601,6 +808,40 @@ export class RaceEngine {
         }
         this.lastRespawnMarker = sf;
         this.nextCpIndex = 0;
+
+        if (this.phase === 'qualifying') {
+          this.qualiCompletedLaps++;
+          const isNewBest = this.qualiBestLapMs === null || lapMs < this.qualiBestLapMs;
+          if (isNewBest) {
+            this.qualiBestLapMs = lapMs;
+          }
+          this.qualiSectorTimesMs[cps.length] = Math.round(nowMs - this.qualiLastSectorStartMs);
+          this.qualiLastSectorStartMs = nowMs;
+          this.lapStartTimeMs = nowMs;
+          this.currentLap = Math.min(QUALI_TARGET_LAPS, this.qualiCompletedLaps + 1);
+          this.sound.playCheckpointChime(true);
+
+          const sec = Math.floor(lapMs / 1000);
+          const min = Math.floor(sec / 60);
+          const remSec = sec % 60;
+          const cs = Math.floor((lapMs % 1000) / 10);
+          const fmt = `${min}:${String(remSec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+          this.checkpointFlash = isNewBest
+            ? `NEW BEST ${fmt}!`
+            : `TIMED LAP ${this.qualiCompletedLaps}/${QUALI_TARGET_LAPS} · ${fmt}`;
+          this.checkpointFlashTimer = 2.0;
+
+          this.callbacks.onLocalQualiLap?.({
+            id: this.localId,
+            name: this.localName,
+            color: this.localColor,
+            bestLapMs: Math.round(this.qualiBestLapMs ?? lapMs),
+            completedLaps: this.qualiCompletedLaps,
+            sectors: [...this.qualiSectorTimesMs],
+          });
+          this.qualiSectorTimesMs = [];
+          return;
+        }
 
         if (this.currentLap >= TOTAL_LAPS) {
           this.localFinished = true;
@@ -639,7 +880,7 @@ export class RaceEngine {
   }
 
   public triggerInstantRespawn(): void {
-    if (this.phase !== 'racing') return;
+    if (this.phase !== 'racing' && this.phase !== 'qualifying') return;
     this.physics.placeAtMarker(this.lastRespawnMarker);
     this.camSwing = 0;
     this.sound.playRespawnSfx();
@@ -662,9 +903,14 @@ export class RaceEngine {
       if (this.cameraToastTimer <= 0) this.cameraToast = null;
     }
 
-    if (this.phase === 'lobby' || this.phase === 'garage' || this.phase === 'podium') {
+    if (
+      this.phase === 'lobby' ||
+      this.phase === 'garage' ||
+      this.phase === 'quali_results' ||
+      this.phase === 'podium'
+    ) {
       this.updateShowcaseOrPodium(dt);
-    } else if (this.phase === 'countdown' || this.phase === 'racing') {
+    } else if (this.phase === 'qualifying' || this.phase === 'countdown' || this.phase === 'racing') {
       this.updateRacing(dt, now);
     }
 
@@ -676,7 +922,61 @@ export class RaceEngine {
     this.sunLight.position.set(focus.x + 42, focus.y + 72, focus.z + 32);
 
     this.renderer.render(this.scene, this.camera);
+
+    // Virtual Rear-View Mirror pass (zero readPixels, throttled to every 2nd frame on mobile/iOS)
+    if (
+      this.mirrorEnabled &&
+      (this.phase === 'qualifying' || this.phase === 'countdown' || this.phase === 'racing')
+    ) {
+      this.renderVirtualMirror();
+    }
   };
+
+  private renderVirtualMirror(): void {
+    const rect = this.callbacks.getMirrorBezelRect?.();
+    if (!rect || rect.width < 16 || rect.height < 12) return;
+
+    const shouldRedrawTarget = !this.isMobile || this.mirrorFrameCounter++ % 2 === 0;
+    if (shouldRedrawTarget) {
+      this.tmpMirrorFwd.set(0, 0, -1).applyQuaternion(this.physics.quaternion);
+      this.mirrorCamera.position
+        .copy(this.physics.position)
+        .addScaledVector(this.tmpMirrorFwd, -0.35);
+      this.mirrorCamera.position.y += 1.02;
+
+      this.tmpMirrorLook
+        .copy(this.mirrorCamera.position)
+        .addScaledVector(this.tmpMirrorFwd, -26);
+      this.tmpMirrorLook.y -= 0.35;
+      this.mirrorCamera.aspect = rect.width / Math.max(1, rect.height);
+      this.mirrorCamera.updateProjectionMatrix();
+      this.mirrorCamera.lookAt(this.tmpMirrorLook);
+
+      const prevVis = this.localRig.root.visible;
+      this.localRig.root.visible = false;
+      this.renderer.setRenderTarget(this.mirrorTarget);
+      this.renderer.render(this.scene, this.mirrorCamera);
+      this.renderer.setRenderTarget(null);
+      this.localRig.root.visible = prevVis;
+    }
+
+    const vw = window.innerWidth || this.container.clientWidth || 1;
+    const vh = Math.max(1, window.innerHeight || this.container.clientHeight || 1);
+    const x = Math.max(0, Math.round(rect.left + 2));
+    const y = Math.max(0, Math.round(vh - rect.bottom + 2));
+    const w = Math.max(1, Math.min(vw - x, Math.round(rect.width - 4)));
+    const h = Math.max(1, Math.min(vh - y, Math.round(rect.height - 4)));
+
+    this.renderer.autoClear = false;
+    this.renderer.setScissorTest(true);
+    this.renderer.setViewport(x, y, w, h);
+    this.renderer.setScissor(x, y, w, h);
+    this.renderer.clearDepth();
+    this.renderer.render(this.mirrorHudScene, this.mirrorHudCamera);
+    this.renderer.setScissorTest(false);
+    this.renderer.setViewport(0, 0, vw, vh);
+    this.renderer.autoClear = true;
+  }
 
   private updateShowcaseOrPodium(dt: number): void {
     if (!this.isDraggingOrbit) {
@@ -704,7 +1004,7 @@ export class RaceEngine {
     // - Garage panel sits on RIGHT -> shift look target right in screen space so kart sits cleanly in open left 55%
     const wideScreen = vw >= 600;
     const screenShift =
-      !wideScreen || this.phase === 'podium'
+      !wideScreen || this.phase === 'podium' || this.phase === 'quali_results'
         ? 0
         : this.phase === 'lobby'
           ? isMobileLandscape
@@ -850,7 +1150,7 @@ export class RaceEngine {
       }
     }
 
-    if (this.phase === 'racing') {
+    if (this.phase === 'racing' || this.phase === 'qualifying') {
       this.checkOrderedCheckpoints(nowMs);
     }
 
@@ -900,21 +1200,28 @@ export class RaceEngine {
 
     if (nowMs - this.lastHudEmit > 50) {
       this.lastHudEmit = nowMs;
-      const rankings = this.getLiveResults();
-      const myRank = rankings.find((r) => r.isLocal)?.position ?? 1;
+      const isQuali = this.phase === 'qualifying';
+      const timingTower = this.buildTimingTower(isQuali);
+      const myEntry = timingTower.find((t) => t.isLocal);
+      const qualiSecLeft = isQuali
+        ? Math.max(0, Math.ceil((this.qualiEndsAtMs - Date.now()) / 1000))
+        : 0;
 
       this.callbacks.onHudUpdate({
+        phase: this.phase,
         speedKmh: out.speedKmh,
         gearLabel: out.gearLabel,
         rpmRatio: out.rpmRatio,
         rpmValue: out.rpmValue,
-        lap: this.currentLap,
-        totalLaps: TOTAL_LAPS,
-        position: myRank,
-        totalRacers: rankings.length,
+        lap: isQuali ? Math.min(QUALI_TARGET_LAPS, this.qualiCompletedLaps + 1) : this.currentLap,
+        totalLaps: isQuali ? QUALI_TARGET_LAPS : TOTAL_LAPS,
+        qualiSecondsLeft: qualiSecLeft,
+        position: myEntry?.position ?? 1,
+        totalRacers: timingTower.length,
         raceTimeMs: this.phase === 'racing' ? Math.max(0, nowMs - this.raceStartTimeMs) : 0,
-        currentLapMs: this.phase === 'racing' ? Math.max(0, nowMs - this.lapStartTimeMs) : 0,
-        bestLapMs: this.bestLapMs,
+        currentLapMs:
+          this.phase === 'racing' || isQuali ? Math.max(0, nowMs - this.lapStartTimeMs) : 0,
+        bestLapMs: isQuali ? this.qualiBestLapMs : this.bestLapMs,
         checkpointIndex: this.nextCpIndex,
         totalCheckpoints: this.assets.checkpoints.length,
         isDrifting: out.isDrifting,
@@ -923,8 +1230,148 @@ export class RaceEngine {
         checkpointFlash: this.checkpointFlash,
         cameraMode: this.cameraMode,
         cameraToast: this.cameraToast,
+        minimapRacers: this.collectMinimapRacers(),
+        proximity: this.computeProximityAlert(),
+        timingTower,
       });
     }
+  }
+
+  private collectMinimapRacers(): MinimapRacer[] {
+    const out: MinimapRacer[] = [
+      {
+        id: this.localId,
+        x: this.physics.position.x,
+        z: this.physics.position.z,
+        yaw: this.physics.yaw,
+        color: this.localColor,
+        isLocal: true,
+      },
+    ];
+    for (const rem of this.remotes.values()) {
+      if (!rem.rig.root.visible) continue;
+      this.tmpProxFwd.set(0, 0, -1).applyQuaternion(rem.rig.root.quaternion);
+      out.push({
+        id: rem.id,
+        x: rem.rig.root.position.x,
+        z: rem.rig.root.position.z,
+        yaw: Math.atan2(-this.tmpProxFwd.x, -this.tmpProxFwd.z),
+        color: rem.color,
+        isLocal: false,
+      });
+    }
+    return out;
+  }
+
+  private computeProximityAlert(): ProximityAlert {
+    const alert: ProximityAlert = { left: 'none', center: 'none', right: 'none' };
+    if (this.remotes.size === 0) return alert;
+
+    this.tmpProxFwd.set(0, 0, -1).applyQuaternion(this.physics.quaternion);
+    this.tmpProxFwd.y = 0;
+    this.tmpProxFwd.normalize();
+    this.tmpProxRight.set(1, 0, 0).applyQuaternion(this.physics.quaternion);
+    this.tmpProxRight.y = 0;
+    this.tmpProxRight.normalize();
+
+    const bump = (cur: 'none' | 'amber' | 'red', next: 'amber' | 'red'): 'amber' | 'red' =>
+      cur === 'red' || next === 'red' ? 'red' : 'amber';
+
+    for (const rem of this.remotes.values()) {
+      if (!rem.rig.root.visible) continue;
+      this.tmpProxRel.subVectors(rem.rig.root.position, this.physics.position);
+      this.tmpProxRel.y = 0;
+      const fwdDist = this.tmpProxRel.dot(this.tmpProxFwd);
+      const rightDist = this.tmpProxRel.dot(this.tmpProxRight);
+      const dist = Math.hypot(fwdDist, rightDist);
+
+      // Alert whenever another kart is within 14m directly behind or alongside us
+      if (dist <= 14.0 && fwdDist <= 1.8) {
+        const level: 'amber' | 'red' = dist <= 6.8 ? 'red' : 'amber';
+        if (rightDist < -1.25) {
+          alert.left = bump(alert.left, level);
+        } else if (rightDist > 1.25) {
+          alert.right = bump(alert.right, level);
+        } else {
+          alert.center = bump(alert.center, level);
+        }
+      }
+    }
+    return alert;
+  }
+
+  private formatShortTime(ms: number): string {
+    const totalCs = Math.floor(ms / 10);
+    const cs = totalCs % 100;
+    const totalSec = Math.floor(totalCs / 100);
+    const sec = totalSec % 60;
+    const min = Math.floor(totalSec / 60);
+    return `${min}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+  }
+
+  private buildTimingTower(isQuali: boolean): TimingTowerEntry[] {
+    if (isQuali) {
+      const standings = this.getQualiStandings();
+      const poleMs = standings[0]?.bestLapMs ?? 0;
+      return standings.map((s) => {
+        let gapText = 'OUT LAP';
+        if (s.bestLapMs > 0) {
+          if (s.position === 1 || poleMs <= 0) {
+            gapText = this.formatShortTime(s.bestLapMs);
+          } else {
+            gapText = `+${((s.bestLapMs - poleMs) / 1000).toFixed(2)}s`;
+          }
+        }
+        return {
+          playerId: s.playerId,
+          name: s.name,
+          color: s.color,
+          position: s.position,
+          gapText,
+          isLocal: s.isLocal,
+        };
+      });
+    }
+
+    const rankings = this.getLiveResults();
+    const localProg = this.computeProgressScore(this.currentLap, this.nextCpIndex, this.physics.position);
+    const progMap = new Map<string, number>();
+    progMap.set(this.localId, localProg);
+    for (const rem of this.remotes.values()) {
+      progMap.set(rem.id, rem.prog);
+    }
+
+    const leader = rankings[0];
+    const leaderProg = leader ? (progMap.get(leader.playerId) ?? 0) : 0;
+    const gatesPerLap = this.assets.checkpoints.length + 1;
+    const lapProgUnit = gatesPerLap * 1000;
+
+    return rankings.map((r) => {
+      let gapText = 'LEADER';
+      if (r.position > 1 && leader) {
+        if (r.finished && leader.finished) {
+          gapText = `+${Math.max(0, (r.totalTimeMs - leader.totalTimeMs) / 1000).toFixed(2)}s`;
+        } else {
+          const diffProg = Math.max(0, leaderProg - (progMap.get(r.playerId) ?? 0));
+          if (diffProg >= lapProgUnit) {
+            const lapsDown = Math.floor(diffProg / lapProgUnit);
+            gapText = `+${lapsDown} LAP`;
+          } else {
+            // Convert track progress delta smoothly into approximate gap seconds (~42s lap)
+            const estSec = (diffProg / lapProgUnit) * 42.0;
+            gapText = `+${estSec.toFixed(2)}s`;
+          }
+        }
+      }
+      return {
+        playerId: r.playerId,
+        name: r.name,
+        color: r.color,
+        position: r.position,
+        gapText,
+        isLocal: r.isLocal,
+      };
+    });
   }
 
   private updateDrivingCamera(
@@ -1095,6 +1542,9 @@ export class RaceEngine {
     for (const rem of this.remotes.values()) {
       rem.rig.dispose();
     }
+    this.mirrorTarget.dispose();
+    this.mirrorQuadGeo.dispose();
+    this.mirrorQuadMat.dispose();
     this.renderer.dispose();
   }
 }

@@ -18,6 +18,16 @@ export interface TrackMarker {
   yaw: number;
 }
 
+export interface MinimapTrackData {
+  /** Ordered closed-loop centerline points in world XZ */
+  points: { x: number; z: number }[];
+  startFinish: { x: number; z: number; nx: number; nz: number };
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
 export interface LoadedGameAssets {
   kartTemplate: THREE.Group;
   trackVisual: THREE.Group;
@@ -33,6 +43,7 @@ export interface LoadedGameAssets {
   startFinish: TrackMarker;
   checkpoints: TrackMarker[]; // Ordered: [cp_1, cp_2, cp_3, cp_4, cp_5, cp_6]
   spawns: TrackMarker[];      // Ordered: [spawn_1 .. spawn_12]
+  minimapTrack: MinimapTrackData;
 }
 
 function extractScaledMarker(obj: THREE.Object3D): TrackMarker {
@@ -271,6 +282,9 @@ export async function loadAllAssets(
     .sort((a, b) => a[0] - b[0])
     .map((e) => e[1]);
 
+  // Auto-sample ordered closed-loop circuit centerline directly from road_collider for the 2D Track Minimap
+  const minimapTrack = extractMinimapCenterline(roadCollider as THREE.Mesh, startFinish, checkpoints);
+
   return {
     kartTemplate,
     trackVisual,
@@ -284,5 +298,78 @@ export async function loadAllAssets(
     startFinish,
     checkpoints,
     spawns,
+    minimapTrack,
+  };
+}
+
+function extractMinimapCenterline(
+  roadCollider: THREE.Mesh,
+  startFinish: TrackMarker,
+  checkpoints: TrackMarker[]
+): MinimapTrackData {
+  const posAttr = roadCollider.geometry.getAttribute('position');
+  const points: { x: number; z: number }[] = [];
+  const tmp = new THREE.Vector3();
+
+  // road_collider is built as sequential 4-vertex cross-section rings around the closed loop;
+  // check if vertex count is divisible by 4 and forms a clean continuous loop, else fall back to spline.
+  if (posAttr && posAttr.count >= 40 && posAttr.count % 4 === 0) {
+    const rings = posAttr.count / 4;
+    const step = Math.max(1, Math.floor(rings / 140));
+    for (let r = 0; r < rings; r += step) {
+      let sx = 0;
+      let sz = 0;
+      for (let k = 0; k < 4; k++) {
+        tmp.fromBufferAttribute(posAttr, r * 4 + k).applyMatrix4(roadCollider.matrixWorld);
+        sx += tmp.x;
+        sz += tmp.z;
+      }
+      points.push({ x: sx * 0.25, z: sz * 0.25 });
+    }
+    // Sanity check continuity: reject if average jump is huge (e.g. if Draco reordered verts)
+    let badJumps = 0;
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i];
+      const b = points[(i + 1) % points.length];
+      if (Math.hypot(b.x - a.x, b.z - a.z) > 45) badJumps++;
+    }
+    if (badJumps > 3) {
+      points.length = 0;
+    }
+  }
+
+  // Fallback: smooth Catmull-Rom curve through ordered start_finish + cp_1..cp_6
+  if (points.length < 20) {
+    const ctrl = [startFinish, ...checkpoints].map((m) => m.position.clone());
+    const curve = new THREE.CatmullRomCurve3(ctrl, true, 'centripetal');
+    const sampled = curve.getPoints(120);
+    for (const p of sampled) {
+      points.push({ x: p.x, z: p.z });
+    }
+  }
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.z < minZ) minZ = p.z;
+    if (p.z > maxZ) maxZ = p.z;
+  }
+
+  return {
+    points,
+    startFinish: {
+      x: startFinish.position.x,
+      z: startFinish.position.z,
+      nx: startFinish.right.x,
+      nz: startFinish.right.z,
+    },
+    minX,
+    maxX,
+    minZ,
+    maxZ,
   };
 }
