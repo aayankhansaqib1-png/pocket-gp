@@ -594,6 +594,222 @@ body {
 .badge-blue { background: rgba(14, 95, 216, 0.12); color: var(--gp-blue); }
 .badge-green { background: rgba(5, 150, 105, 0.14); color: var(--success); }
 .badge-gold { background: rgba(217, 119, 6, 0.14); color: #b45309; }
+.badge-muted { background: rgba(100, 116, 139, 0.16); color: var(--ink-muted); }
+
+/* Among Us-Style Join / Leave Notification Stack */
+.room-toast-stack {
+  position: fixed;
+  top: max(56px, calc(env(safe-area-inset-top) + 46px));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 48;
+}
+
+.room-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  pointer-events: none;
+  animation: toastSlideIn 0.22s ease-out;
+  transition: opacity 0.32s ease, transform 0.32s ease;
+}
+
+.room-toast.fade-out {
+  opacity: 0;
+  transform: translateY(-8px);
+}
+
+@keyframes toastSlideIn {
+  from { opacity: 0; transform: translateY(-10px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Group Chat Toggle Badge, Collapsible Drawer & Floating Race Previews */
+.chat-toggle-btn {
+  position: relative;
+}
+
+.chat-unread-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 800;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid #ffffff;
+  pointer-events: none;
+}
+
+.chat-drawer {
+  position: fixed;
+  top: max(58px, calc(env(safe-area-inset-top) + 48px));
+  right: max(18px, env(safe-area-inset-right));
+  width: min(310px, 84vw);
+  height: min(330px, calc(100dvh - 110px));
+  border-radius: 18px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 60;
+  pointer-events: auto;
+}
+
+.chat-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+.chat-messages-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+
+.chat-empty {
+  margin: auto;
+  font-size: 12px;
+  color: var(--ink-soft);
+  text-align: center;
+}
+
+.chat-msg {
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  font-size: 12.5px;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.chat-msg-me {
+  background: rgba(14, 95, 216, 0.09);
+  border-color: rgba(14, 95, 216, 0.2);
+}
+
+.chat-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.chat-msg-sender {
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--ink-muted);
+}
+
+.chat-msg-body {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.chat-form {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Strictly 16px so iOS Safari never auto-zooms when focusing chat input */
+.chat-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 16px !important;
+}
+
+.chat-send-btn {
+  padding: 7px 13px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.chat-preview-stack {
+  position: fixed;
+  top: max(96px, calc(env(safe-area-inset-top) + 86px));
+  right: max(22px, env(safe-area-inset-right));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  max-width: min(300px, 60vw);
+  pointer-events: none;
+  z-index: 44;
+}
+
+.chat-preview-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  max-width: 100%;
+  pointer-events: none;
+  animation: toastSlideIn 0.2s ease-out;
+  transition: opacity 0.35s ease, transform 0.35s ease;
+}
+
+.chat-preview-pill.fade-out {
+  opacity: 0;
+  transform: translateY(-6px);
+}
+
+.chat-preview-sender {
+  font-weight: 800;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.chat-preview-text {
+  font-weight: 500;
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px), (max-height: 540px) {
+  .room-toast-stack {
+    top: max(44px, calc(env(safe-area-inset-top) + 38px));
+  }
+  .chat-drawer {
+    top: 48px;
+    right: max(28px, env(safe-area-inset-right));
+    width: min(290px, 54vw);
+    height: calc(100dvh - 60px);
+  }
+  .chat-preview-stack {
+    top: 48px;
+    right: max(28px, env(safe-area-inset-right));
+  }
+}
 
 /* Garage Panel */
 .garage-wrap {

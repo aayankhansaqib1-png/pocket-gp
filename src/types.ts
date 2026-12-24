@@ -58,9 +58,25 @@ export interface PlayerMeta {
   color: string;
   isHost: boolean;
   ready: boolean;
+  away?: boolean;
   spawnIndex: number;
   tuning: TuningConfig;
   joinedAt: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  color: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface RoomToastEvent {
+  type: 'join' | 'leave';
+  playerName: string;
+  color: string;
 }
 
 export interface TelemetryPacket {

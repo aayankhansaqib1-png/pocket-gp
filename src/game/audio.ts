@@ -441,4 +441,28 @@ export class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.18);
   }
+
+  /**
+   * Subtle frosted notification chime for player join/leave toasts (respects mute).
+   */
+  public playNotificationChime(type: 'join' | 'leave'): void {
+    if (!this.ctx || !this.compressor || this.muted) return;
+    const now = this.ctx.currentTime;
+    const notes = type === 'join' ? [587.33, 880.0] : [523.25, 415.3];
+    notes.forEach((freq, i) => {
+      if (!this.ctx || !this.compressor) return;
+      const t = now + i * 0.065;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.11, t + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+      osc.connect(gain);
+      gain.connect(this.compressor);
+      osc.start(t);
+      osc.stop(t + 0.18);
+    });
+  }
 }

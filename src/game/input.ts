@@ -35,9 +35,16 @@ export class InputManager {
     window.addEventListener('blur', this.onBlur);
   }
 
+  private isTypingInInput(): boolean {
+    const active = document.activeElement as HTMLElement | null;
+    if (!active) return false;
+    const tag = active.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || active.isContentEditable;
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    const targetTag = (e.target as HTMLElement | null)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || this.isTypingInInput()) return;
 
     const code = e.code;
     if (
@@ -84,6 +91,23 @@ export class InputManager {
    * @param speedNorm Normalized speed (0 = standstill, 1 = top speed) for high-speed stability damping
    */
   public poll(dt: number, speedNorm = 0): DrivingInput {
+    // Completely disable driving/camera/respawn shortcuts whenever a text/chat input is focused!
+    if (this.isTypingInInput()) {
+      this.keys.clear();
+      this.respawnQueued = false;
+      this.cameraQueued = false;
+      this.smoothedSteer += (0 - this.smoothedSteer) * (1 - Math.exp(-16 * dt));
+      return {
+        steer: Math.abs(this.smoothedSteer) < 0.004 ? 0 : this.smoothedSteer,
+        rawSteer: 0,
+        throttle: 0,
+        brake: 0,
+        drift: false,
+        respawnPressed: false,
+        cameraPressed: false,
+      };
+    }
+
     let rawSteer = 0;
     let throttle = 0;
     let brake = 0;

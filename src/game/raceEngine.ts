@@ -129,6 +129,7 @@ export class RaceEngine {
   private lastFrameTime = performance.now();
   private lastHudEmit = 0;
   private emitDustAccum = 0;
+  private lastKerbVibrateMs = 0;
 
   // Garage showcase pose on sunlit scaled Main Straight pit apron in front of Pit Building & Gantry
   private readonly garageShowcasePos = new THREE.Vector3(0, 0.02, 16 * TRACK_SCALE.z);
@@ -624,6 +625,19 @@ export class RaceEngine {
     }
   }
 
+  public getRaceSessionSnapshot(): { lap: number; nextCpIndex: number; pos: [number, number, number]; yaw: number } {
+    return {
+      lap: this.currentLap,
+      nextCpIndex: this.nextCpIndex,
+      pos: [
+        Math.round(this.physics.position.x * 100) / 100,
+        Math.round(this.physics.position.y * 100) / 100,
+        Math.round(this.physics.position.z * 100) / 100,
+      ],
+      yaw: this.physics.yaw,
+    };
+  }
+
   public triggerInstantRespawn(): void {
     if (this.phase !== 'racing') return;
     this.physics.placeAtMarker(this.lastRespawnMarker);
@@ -771,19 +785,25 @@ export class RaceEngine {
       this.assets.roadCollider,
       this.assets.wallCollider,
       this.assets.kerbZones,
+      this.assets.allKerbsMesh,
       this.assets.roadNormalMatrix,
       this.assets.wallNormalMatrix,
       controlsLocked
     );
     this.lastSpeedNorm = out.speedNorm;
 
-    // Apply transform, suspension jolt, wheel/steering kinematics, and driver_head apex look + lean!
+    // Apply transform, authentic weight-transfer chassis pitch/roll, kerb vibration, wheels & driver_head!
     this.localRig.root.position.copy(out.position);
     this.localRig.root.quaternion.copy(out.quaternion);
-    this.localRig.applyTuningVisuals(this.derivedStats, out.chassisJoltY);
+    this.localRig.applyTuningVisuals(
+      this.derivedStats,
+      out.chassisJoltY,
+      out.chassisPitchRad,
+      out.chassisRollRad
+    );
     this.localRig.updateKinematics(out.forwardSpeedMs, out.steerAngleRad, dt);
 
-    // Sync 5-speed gearbox shifts & real RPM directly into the warm procedural engine synth!
+    // Sync 5-speed gearbox shifts, engine RPM & full-circuit red-and-white kerb rumble into Web Audio!
     if (out.shiftEvent) {
       this.sound.triggerShift(out.shiftEvent);
     }
@@ -793,11 +813,21 @@ export class RaceEngine {
       out.rpmRatio,
       controls.throttle,
       out.slipIntensity,
-      out.onKerbZone ? Math.min(1, Math.abs(out.forwardSpeedMs) / 14) : 0,
+      out.kerbRumbleIntensity,
       out.isBottomingOut
     );
     if (out.wallImpactStrength > 0.1) {
       this.sound.playWallBump(out.wallImpactStrength);
+    }
+
+    // Throttled mobile haptic rumble pulses (25ms) when riding red-and-white kerbs > 15 km/h
+    if (out.kerbRumbleIntensity > 0.05 && nowMs - this.lastKerbVibrateMs > 95) {
+      this.lastKerbVibrateMs = nowMs;
+      try {
+        navigator.vibrate?.(25);
+      } catch {
+        // Ignore on unsupported browsers
+      }
     }
 
     // Drift smoke puffs & kerb bottom-out sparks
@@ -822,8 +852,19 @@ export class RaceEngine {
       this.checkOrderedCheckpoints(nowMs);
     }
 
-    // Multi-Camera System: Chase Cam, Close Action Cam, FPP Helmet Cam, T-Cam TV Pod
-    this.updateDrivingCamera(dt, nowMs, out.position, out.quaternion, out.speedNorm, out.steerAngleRad, out.signedSlipRad, out.isDrifting, out.driftBoostActive);
+    // Multi-Camera System: Chase Cam, Close Action Cam, FPP Helmet Cam, T-Cam TV Pod (+ kerb camera shake!)
+    this.updateDrivingCamera(
+      dt,
+      nowMs,
+      out.position,
+      out.quaternion,
+      out.speedNorm,
+      out.steerAngleRad,
+      out.signedSlipRad,
+      out.isDrifting,
+      out.driftBoostActive,
+      out.kerbRumbleIntensity
+    );
 
     // Broadcast 20 Hz throttled telemetry
     const prog = this.computeProgressScore(this.currentLap, this.nextCpIndex, out.position);
@@ -893,31 +934,39 @@ export class RaceEngine {
     steerRad: number,
     signedSlipRad: number,
     isDrifting: boolean,
-    driftBoostActive: boolean
+    driftBoostActive: boolean,
+    kerbRumbleIntensity: number
   ): void {
     const fwd = this.tmpVec.set(0, 0, -1).applyQuaternion(kartQuat);
     const right = this.tmpRight.set(1, 0, 0).applyQuaternion(kartQuat);
     const up = this.tmpUp.set(0, 1, 0).applyQuaternion(kartQuat);
+
+    // Speed-scaled high-frequency camera shake while riding red-and-white kerbs (> 15 km/h)
+    const shakeAmp = kerbRumbleIntensity * (0.018 + speedNorm * 0.032);
+    const kerbShakeX = shakeAmp > 0 ? Math.sin(nowMs * 0.085) * shakeAmp : 0;
+    const kerbShakeY = shakeAmp > 0 ? Math.cos(nowMs * 0.112) * shakeAmp * 1.15 : 0;
 
     let targetFov = BASE_RACE_FOV + speedNorm * (MAX_RACE_FOV - BASE_RACE_FOV) + (driftBoostActive ? 2.5 : 0);
 
     if (this.cameraMode === 'fpp') {
       // 3. FPP Helmet Cam: mounted right at driver's eye level inside cockpit (follows Ride Height & jolts!)
       const vib = speedNorm * speedNorm;
-      const vibX = Math.sin(nowMs * 0.055) * 0.0035 * vib;
-      const vibY = Math.cos(nowMs * 0.078) * 0.004 * vib;
+      const vibX = Math.sin(nowMs * 0.055) * 0.0035 * vib + kerbShakeX * 0.45;
+      const vibY = Math.cos(nowMs * 0.078) * 0.004 * vib + kerbShakeY * 0.55;
       this.tmpLocalMount.set(vibX, 0.425 + vibY, 0.085);
       this.localRig.getChassisLocalPointWorld(this.tmpLocalMount, this.camPos);
 
-      // Subtle head-look yaw (~7.5 deg into corners) and slight horizon roll (~3 deg)
+      // Subtle head-look yaw (~7.5 deg into corners) and slight horizon roll (~3 deg + kerb buzz)
       const turnNorm = THREE.MathUtils.clamp(steerRad / 0.36, -1, 1);
       const targetYaw = turnNorm * THREE.MathUtils.degToRad(7.5);
-      const targetRoll = turnNorm * THREE.MathUtils.degToRad(3.0) + Math.sin(nowMs * 0.042) * 0.004 * vib;
+      const targetRoll =
+        turnNorm * THREE.MathUtils.degToRad(3.0) +
+        Math.sin(nowMs * 0.042) * 0.004 * vib +
+        Math.sin(nowMs * 0.095) * 0.016 * kerbRumbleIntensity;
       const headSmooth = 1 - Math.exp(-10 * dt);
       this.fppLookYaw += (targetYaw - this.fppLookYaw) * headSmooth;
       this.fppHorizonRoll += (targetRoll - this.fppHorizonRoll) * headSmooth;
 
-      // Slight downward pitch (-5.5 deg) so steering wheel, nosecone, and turning front wheels frame cleanly!
       this.tmpEulerCam.set(THREE.MathUtils.degToRad(-5.5), this.fppLookYaw, this.fppHorizonRoll, 'YXZ');
       this.tmpQuatLook.setFromEuler(this.tmpEulerCam);
       this.tmpQuatCam.copy(kartQuat).multiply(this.tmpQuatLook);
@@ -927,7 +976,7 @@ export class RaceEngine {
       targetFov = 70 + speedNorm * 8 + (driftBoostActive ? 2.5 : 0);
     } else if (this.cameraMode === 'tcam') {
       // 4. T-Cam (Roll-Hoop TV Pod): classic Formula broadcast view showing the turning helmet & full front end
-      this.tmpLocalMount.set(0, 0.84, 1.05);
+      this.tmpLocalMount.set(kerbShakeX * 0.5, 0.84 + kerbShakeY * 0.55, 1.05);
       this.localRig.getChassisLocalPointWorld(this.tmpLocalMount, this.tmpVec2);
       this.camPos.lerp(this.tmpVec2, 1 - Math.exp(-24 * dt));
 
@@ -969,7 +1018,7 @@ export class RaceEngine {
       this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-16.0 * dt));
 
       this.camera.up.set(0, 1, 0);
-      this.camera.position.copy(this.camPos);
+      this.camera.position.copy(this.camPos).addScaledVector(right, kerbShakeX).addScaledVector(up, kerbShakeY);
       this.camera.lookAt(this.camLook);
       targetFov = 68 + speedNorm * 12 + (driftBoostActive ? 3.0 : 0);
     } else {
@@ -1000,7 +1049,7 @@ export class RaceEngine {
       this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-13.5 * dt));
 
       this.camera.up.set(0, 1, 0);
-      this.camera.position.copy(this.camPos);
+      this.camera.position.copy(this.camPos).addScaledVector(right, kerbShakeX * 1.15).addScaledVector(up, kerbShakeY * 1.15);
       this.camera.lookAt(this.camLook);
     }
 

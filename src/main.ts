@@ -3,7 +3,7 @@ import { GARAGE_DURATION_SEC, KART_COLOR_PRESETS, type GamePhase, type TuningCon
 import { DEFAULT_TUNING } from './game/tuning';
 import { loadAllAssets } from './game/assets';
 import { RaceEngine } from './game/raceEngine';
-import { generateRoomCode, MultiplayerManager } from './net/multiplayer';
+import { generateRoomCode, MultiplayerManager, saveActiveSession } from './net/multiplayer';
 import { fetchAllTimeLeaderboard, isSupabaseConfigured, saveRaceResultToLeaderboard } from './net/supabase';
 import { AppUI } from './ui/appUI';
 
@@ -34,6 +34,31 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const persistSession = () => {
+    const snap = engine?.getRaceSessionSnapshot();
+    saveActiveSession({
+      playerId: mp.localId,
+      roomCode: mp.roomCode,
+      isSolo: mp.isSolo,
+      name: currentName,
+      color: currentColor,
+      tuning: currentTuning,
+      phase: currentPhase,
+      lap: snap?.lap,
+      nextCpIndex: snap?.nextCpIndex,
+      pos: snap?.pos,
+      yaw: snap?.yaw,
+      updatedAt: Date.now(),
+    });
+  };
+
+  // Persist active session cleanly whenever app backgrounds on mobile
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      persistSession();
+    }
+  });
+
   const enterGarage = (endsAt: number) => {
     currentPhase = 'garage';
     garageEndsAt = endsAt;
@@ -46,6 +71,7 @@ async function bootstrap(): Promise<void> {
       garageSecondsLeft: leftSec,
       players: mp.players,
     });
+    persistSession();
 
     garageTimerHandle = window.setInterval(() => {
       const rem = Math.max(0, Math.ceil((garageEndsAt - Date.now()) / 1000));
@@ -66,6 +92,7 @@ async function bootstrap(): Promise<void> {
     engine?.setPhase('countdown', mp.localPlayer.spawnIndex);
     engine?.syncLobbyPlayers(mp.players);
     ui.setState({ phase: 'countdown' });
+    persistSession();
   };
 
   const startRaceNow = async () => {
@@ -110,6 +137,13 @@ async function bootstrap(): Promise<void> {
         ui.setState({ roomResults: engine.getLiveResults() });
       }
     },
+    onChatMessage: (msg) => {
+      ui.addChatMessage(msg);
+    },
+    onRoomToast: (evt) => {
+      ui.showRoomToast(evt);
+      engine?.sound.playNotificationChime(evt.type);
+    },
     onStatusChange: (_status, detail) => {
       ui.setState({ connectionStatus: detail ?? '' });
     },
@@ -132,6 +166,7 @@ async function bootstrap(): Promise<void> {
       },
       onCreateRoom: async () => {
         engine?.sound.unlock();
+        ui.clearChat();
         const code = generateRoomCode();
         const ok = await mp.joinOrCreateRoom(code, currentName, currentColor, true);
         if (ok) {
@@ -139,20 +174,24 @@ async function bootstrap(): Promise<void> {
           url.searchParams.set('room', mp.roomCode);
           window.history.replaceState({}, '', url.toString());
           ui.setState({ inRoom: true, isSolo: false, roomCode: mp.roomCode, players: mp.players });
+          persistSession();
         }
       },
       onJoinRoom: async (code) => {
         engine?.sound.unlock();
+        ui.clearChat();
         const ok = await mp.joinOrCreateRoom(code, currentName, currentColor, false);
         if (ok) {
           const url = new URL(window.location.href);
           url.searchParams.set('room', mp.roomCode);
           window.history.replaceState({}, '', url.toString());
           ui.setState({ inRoom: true, isSolo: false, roomCode: mp.roomCode, players: mp.players });
+          persistSession();
         }
       },
       onStartSolo: () => {
         engine?.sound.unlock();
+        ui.clearChat();
         mp.startSolo(currentName, currentColor);
         engine?.setLocalIdentity(mp.localId, currentName, currentColor);
         ui.setState({ inRoom: false, isSolo: true, roomCode: 'SOLO', players: mp.players });
@@ -160,7 +199,8 @@ async function bootstrap(): Promise<void> {
       },
       onLeaveRoom: async () => {
         stopGarageTimer();
-        await mp.leaveRoom();
+        ui.clearChat();
+        await mp.leaveRoom(true);
         mp.startSolo(currentName, currentColor);
         const url = new URL(window.location.href);
         url.searchParams.delete('room');
@@ -168,6 +208,7 @@ async function bootstrap(): Promise<void> {
         currentPhase = 'lobby';
         engine?.setPhase('lobby');
         ui.setState({ phase: 'lobby', inRoom: false, isSolo: true, roomCode: 'SOLO', players: mp.players });
+        persistSession();
       },
       onHostStartGarage: async () => {
         engine?.sound.unlock();
@@ -198,6 +239,9 @@ async function bootstrap(): Promise<void> {
       onToggleMute: () => {
         engine?.sound.unlock();
         return engine ? engine.sound.toggleMute() : false;
+      },
+      onSendChat: (text) => {
+        mp.sendChatMessage(text);
       },
       onTouchInput: (control, pressed) => {
         engine?.sound.unlock();

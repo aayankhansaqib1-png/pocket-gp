@@ -24,6 +24,8 @@ export interface LoadedGameAssets {
   roadCollider: THREE.Mesh;
   wallCollider: THREE.Mesh;
   kerbZones: THREE.Mesh | null;
+  /** All visual red-and-white corner kerbs across the circuit (for rumble, shake & haptics) */
+  allKerbsMesh: THREE.Mesh | null;
   roadNormalMatrix: THREE.Matrix3;
   wallNormalMatrix: THREE.Matrix3;
   startFinish: TrackMarker;
@@ -117,7 +119,8 @@ export async function loadAllAssets(
   colliderScene.scale.set(TRACK_SCALE.x, TRACK_SCALE.y, TRACK_SCALE.z);
   colliderScene.updateMatrixWorld(true);
 
-  // Configure crisp mobile-friendly shadows on visual track
+  // Configure crisp mobile-friendly shadows on visual track and locate red-and-white kerb mesh
+  let allKerbsMesh: THREE.Mesh | null = null;
   trackVisual.traverse((child) => {
     if ((child as THREE.Mesh).isMesh) {
       const mesh = child as THREE.Mesh;
@@ -130,6 +133,15 @@ export async function loadAllAssets(
         name.includes('floodlight') ||
         name.includes('tent') ||
         name.includes('truck');
+
+      // Detect red-and-white kerb mesh by name or material name (Kerb_Red)
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      const hasKerbMat = mats.some((m) => m && /kerb|curb/i.test(m.name));
+      if (!allKerbsMesh && (name.includes('kerb') || name.includes('curb') || hasKerbMat)) {
+        allKerbsMesh = mesh;
+        mesh.geometry.computeBoundingBox();
+        mesh.geometry.computeBoundingSphere();
+      }
     }
   });
 
@@ -191,6 +203,7 @@ export async function loadAllAssets(
     roadCollider,
     wallCollider,
     kerbZones,
+    allKerbsMesh,
     roadNormalMatrix,
     wallNormalMatrix,
     startFinish,

@@ -1,5 +1,12 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
-import type { GamePhase, PlayerMeta, TelemetryPacket, TuningConfig } from '../types';
+import type {
+  ChatMessage,
+  GamePhase,
+  PlayerMeta,
+  RoomToastEvent,
+  TelemetryPacket,
+  TuningConfig,
+} from '../types';
 import { DEFAULT_TUNING } from '../game/tuning';
 import { isSupabaseConfigured, supabase } from './supabase';
 
@@ -17,15 +24,34 @@ export interface FinishPayload {
   bestLapMs: number;
 }
 
+export interface SavedSessionState {
+  playerId: string;
+  roomCode: string;
+  isSolo: boolean;
+  name: string;
+  color: string;
+  tuning: TuningConfig;
+  phase: GamePhase;
+  lap?: number;
+  nextCpIndex?: number;
+  pos?: [number, number, number];
+  yaw?: number;
+  updatedAt: number;
+}
+
 export interface MultiplayerCallbacks {
   onPlayersChange: (players: PlayerMeta[]) => void;
   onPhaseChange: (payload: PhaseChangePayload) => void;
   onTelemetry: (packet: TelemetryPacket) => void;
   onRemoteFinish: (payload: FinishPayload) => void;
+  onChatMessage: (message: ChatMessage) => void;
+  onRoomToast: (event: RoomToastEvent) => void;
   onStatusChange: (status: 'offline' | 'connecting' | 'connected' | 'error', detail?: string) => void;
 }
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const SESSION_KEY = 'pocket_gp_active_session_v1';
+const GRACE_PERIOD_MS = 60_000;
 
 export function generateRoomCode(): string {
   let out = '';
@@ -35,11 +61,44 @@ export function generateRoomCode(): string {
   return out;
 }
 
-function makePlayerId(): string {
+function getOrCreateSessionPlayerId(): string {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedSessionState>;
+      if (parsed.playerId && typeof parsed.playerId === 'string') {
+        return parsed.playerId;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
     return crypto.randomUUID().slice(0, 12);
   }
   return 'p_' + Math.random().toString(36).slice(2, 12);
+}
+
+export function saveActiveSession(state: SavedSessionState): void {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadActiveSession(): SavedSessionState | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedSessionState;
+    if (!parsed || typeof parsed.roomCode !== 'string') return null;
+    // Discard sessions older than 20 minutes
+    if (Date.now() - (parsed.updatedAt ?? 0) > 20 * 60 * 1000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 export class MultiplayerManager {
@@ -54,20 +113,38 @@ export class MultiplayerManager {
   private lastTelemetrySent = 0;
   private readonly telemetryIntervalMs = 50; // 20 Hz throttled updates
 
+  // 60-second background grace period tracking for remote players
+  private knownPlayers = new Map<string, PlayerMeta>();
+  private graceTimers = new Map<string, number>();
+  private explicitlyLeft = new Set<string>();
+  private initialSyncCompleted = false;
+  private reconnecting = false;
+
   constructor(callbacks: MultiplayerCallbacks) {
     this.callbacks = callbacks;
-    this.localId = makePlayerId();
+    this.localId = getOrCreateSessionPlayerId();
     this.localPlayer = {
       id: this.localId,
       name: 'Driver',
       color: '#0e5fd8',
       isHost: true,
       ready: false,
+      away: false,
       spawnIndex: 0,
       tuning: { ...DEFAULT_TUNING },
       joinedAt: Date.now(),
     };
     this.players = [this.localPlayer];
+
+    // Auto-reconnect seamlessly when a mobile player returns from background / lock screen
+    const handleForegroundReturn = () => {
+      if (document.visibilityState === 'visible') {
+        void this.reconnectIfNeeded();
+      }
+    };
+    document.addEventListener('visibilitychange', handleForegroundReturn);
+    window.addEventListener('pageshow', () => void this.reconnectIfNeeded());
+    window.addEventListener('focus', () => void this.reconnectIfNeeded());
   }
 
   public get canUseMultiplayer(): boolean {
@@ -78,8 +155,18 @@ export class MultiplayerManager {
     return this.localPlayer.isHost;
   }
 
+  private clearAllGraceTimers(): void {
+    for (const timerId of this.graceTimers.values()) {
+      window.clearTimeout(timerId);
+    }
+    this.graceTimers.clear();
+    this.knownPlayers.clear();
+    this.explicitlyLeft.clear();
+    this.initialSyncCompleted = false;
+  }
+
   public startSolo(name: string, color: string): void {
-    void this.leaveRoom();
+    void this.leaveRoom(false);
     this.isSolo = true;
     this.roomCode = 'SOLO';
     this.localPlayer = {
@@ -88,6 +175,7 @@ export class MultiplayerManager {
       color,
       isHost: true,
       ready: false,
+      away: false,
       spawnIndex: 0,
       tuning: { ...this.localPlayer.tuning },
       joinedAt: Date.now(),
@@ -101,14 +189,18 @@ export class MultiplayerManager {
     roomCodeInput: string,
     name: string,
     color: string,
-    isCreator: boolean
+    isCreator: boolean,
+    preserveJoinTime = false
   ): Promise<boolean> {
     if (!supabase) {
       this.startSolo(name, color);
       return false;
     }
 
-    await this.leaveRoom();
+    await this.teardownChannelOnly();
+    if (!preserveJoinTime) {
+      this.clearAllGraceTimers();
+    }
 
     const cleanCode = roomCodeInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
     this.roomCode = cleanCode.length === 4 ? cleanCode : generateRoomCode();
@@ -118,12 +210,14 @@ export class MultiplayerManager {
       id: this.localId,
       name: name.trim().slice(0, 20) || 'Driver',
       color,
-      isHost: isCreator,
-      ready: false,
-      spawnIndex: 0,
+      isHost: preserveJoinTime ? this.localPlayer.isHost : isCreator,
+      ready: preserveJoinTime ? this.localPlayer.ready : false,
+      away: false,
+      spawnIndex: this.localPlayer.spawnIndex,
       tuning: { ...this.localPlayer.tuning },
-      joinedAt: Date.now() - (isCreator ? 10000 : 0),
+      joinedAt: preserveJoinTime ? this.localPlayer.joinedAt : Date.now() - (isCreator ? 10000 : 0),
     };
+    this.knownPlayers.set(this.localId, { ...this.localPlayer });
 
     this.callbacks.onStatusChange('connecting', `Room ${this.roomCode}`);
 
@@ -156,6 +250,18 @@ export class MultiplayerManager {
       }
     });
 
+    ch.on('broadcast', { event: 'chat_message' }, ({ payload }) => {
+      if (payload) {
+        this.callbacks.onChatMessage(payload as ChatMessage);
+      }
+    });
+
+    ch.on('broadcast', { event: 'player_leave' }, ({ payload }) => {
+      if (payload && typeof payload.id === 'string') {
+        this.handleExplicitRemoteLeave(payload.id as string);
+      }
+    });
+
     this.channel = ch;
 
     return new Promise<boolean>((resolve) => {
@@ -169,7 +275,7 @@ export class MultiplayerManager {
             resolve(true);
           }
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          this.callbacks.onStatusChange('error', 'Realtime connection failed');
+          this.callbacks.onStatusChange('error', 'Reconnecting...');
           if (!settled) {
             settled = true;
             resolve(false);
@@ -179,23 +285,129 @@ export class MultiplayerManager {
     });
   }
 
+  /**
+   * Automatically restores Supabase Realtime channel & Presence when returning from mobile background.
+   */
+  public async reconnectIfNeeded(): Promise<void> {
+    if (this.isSolo || this.roomCode === 'SOLO' || !supabase || this.reconnecting) return;
+    this.reconnecting = true;
+    try {
+      const state = (this.channel as (RealtimeChannel & { state?: string }) | null)?.state;
+      if (this.channel && state === 'joined') {
+        await this.channel.track({ ...this.localPlayer, away: false });
+        this.callbacks.onStatusChange('connected', `Room ${this.roomCode}`);
+      } else {
+        await this.joinOrCreateRoom(
+          this.roomCode,
+          this.localPlayer.name,
+          this.localPlayer.color,
+          this.localPlayer.isHost,
+          true
+        );
+      }
+    } catch {
+      // Next foreground/focus event will retry
+    } finally {
+      this.reconnecting = false;
+    }
+  }
+
+  private handleExplicitRemoteLeave(remoteId: string): void {
+    if (remoteId === this.localId) return;
+    this.explicitlyLeft.add(remoteId);
+
+    const timer = this.graceTimers.get(remoteId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.graceTimers.delete(remoteId);
+    }
+
+    const removed = this.knownPlayers.get(remoteId);
+    if (removed) {
+      this.knownPlayers.delete(remoteId);
+      this.emitSortedRoster();
+      this.callbacks.onRoomToast({
+        type: 'leave',
+        playerName: removed.name,
+        color: removed.color,
+      });
+    }
+  }
+
   private handlePresenceSync(ch: RealtimeChannel): void {
     const state = ch.presenceState<PlayerMeta>();
-    const list: PlayerMeta[] = [];
+    const liveIds = new Set<string>();
 
     for (const key of Object.keys(state)) {
       const entries = state[key];
-      if (entries && entries.length > 0) {
-        const latest = entries[entries.length - 1];
-        list.push({ ...latest });
+      if (!entries || entries.length === 0) continue;
+      const latest = { ...entries[entries.length - 1], away: false };
+      liveIds.add(latest.id);
+      this.explicitlyLeft.delete(latest.id);
+
+      const hadGraceTimer = this.graceTimers.has(latest.id);
+      if (hadGraceTimer) {
+        // Player returned cleanly within the 60s background grace period — no false join/leave toast!
+        window.clearTimeout(this.graceTimers.get(latest.id));
+        this.graceTimers.delete(latest.id);
+      }
+
+      const wasKnown = this.knownPlayers.has(latest.id);
+      this.knownPlayers.set(latest.id, latest);
+
+      if (this.initialSyncCompleted && !wasKnown && !hadGraceTimer && latest.id !== this.localId) {
+        this.callbacks.onRoomToast({
+          type: 'join',
+          playerName: latest.name,
+          color: latest.color,
+        });
       }
     }
 
-    // Sort deterministically by join timestamp then id so spawn slots & host are identical for all clients
+    // Ensure local player is always tracked in knownPlayers
+    this.knownPlayers.set(this.localId, { ...this.localPlayer, away: false });
+    liveIds.add(this.localId);
+
+    // Any previously known remote player missing from Presence enters a 60s grace period (unless explicit Leave)
+    for (const [id, meta] of this.knownPlayers.entries()) {
+      if (id === this.localId || liveIds.has(id)) continue;
+      if (this.explicitlyLeft.has(id)) {
+        this.knownPlayers.delete(id);
+        continue;
+      }
+      if (!this.graceTimers.has(id)) {
+        meta.away = true;
+        const timerId = window.setTimeout(() => {
+          this.graceTimers.delete(id);
+          const expired = this.knownPlayers.get(id);
+          if (expired && expired.away) {
+            this.knownPlayers.delete(id);
+            this.emitSortedRoster();
+            this.callbacks.onRoomToast({
+              type: 'leave',
+              playerName: expired.name,
+              color: expired.color,
+            });
+          }
+        }, GRACE_PERIOD_MS);
+        this.graceTimers.set(id, timerId);
+      }
+    }
+
+    this.initialSyncCompleted = true;
+    this.emitSortedRoster();
+  }
+
+  private emitSortedRoster(): void {
+    const list = Array.from(this.knownPlayers.values());
     list.sort((a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id));
 
+    // Elect first active (non-away) player as host; fallback to index 0
+    const hostCandidateIdx = list.findIndex((p) => !p.away);
+    const hostIdx = hostCandidateIdx >= 0 ? hostCandidateIdx : 0;
+
     list.forEach((p, idx) => {
-      p.isHost = idx === 0;
+      p.isHost = idx === hostIdx;
       p.spawnIndex = idx % 12;
       if (p.id === this.localId) {
         this.localPlayer.isHost = p.isHost;
@@ -207,20 +419,53 @@ export class MultiplayerManager {
     this.callbacks.onPlayersChange(this.players);
   }
 
-  public async updateLocalMeta(patch: Partial<Pick<PlayerMeta, 'name' | 'color' | 'ready' | 'tuning'>>): Promise<void> {
+  public async updateLocalMeta(
+    patch: Partial<Pick<PlayerMeta, 'name' | 'color' | 'ready' | 'tuning'>>
+  ): Promise<void> {
     this.localPlayer = {
       ...this.localPlayer,
       ...patch,
+      away: false,
       tuning: patch.tuning ? { ...patch.tuning } : this.localPlayer.tuning,
     };
 
-    // Update local copy in roster immediately
+    this.knownPlayers.set(this.localId, { ...this.localPlayer });
     this.players = this.players.map((p) => (p.id === this.localId ? { ...this.localPlayer } : p));
     this.callbacks.onPlayersChange(this.players);
 
     if (this.channel && !this.isSolo) {
-      await this.channel.track(this.localPlayer);
+      try {
+        await this.channel.track(this.localPlayer);
+      } catch {
+        // Ignore transient track failure while backgrounded
+      }
     }
+  }
+
+  public sendChatMessage(rawText: string): ChatMessage | null {
+    const text = rawText.trim().slice(0, 140);
+    if (!text) return null;
+
+    const msg: ChatMessage = {
+      id: `${this.localId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      senderId: this.localId,
+      senderName: this.localPlayer.name,
+      color: this.localPlayer.color,
+      text,
+      timestamp: Date.now(),
+    };
+
+    // Echo locally immediately
+    this.callbacks.onChatMessage(msg);
+
+    if (this.channel && !this.isSolo) {
+      void this.channel.send({
+        type: 'broadcast',
+        event: 'chat_message',
+        payload: msg,
+      });
+    }
+    return msg;
   }
 
   public async broadcastPhaseChange(payload: PhaseChangePayload): Promise<void> {
@@ -247,15 +492,16 @@ export class MultiplayerManager {
   }
 
   public async broadcastFinish(payload: FinishPayload): Promise<void> {
-    if (!this.channel || this.isSolo) return;
-    await this.channel.send({
-      type: 'broadcast',
-      event: 'finish',
-      payload,
-    });
+    if (this.channel && !this.isSolo) {
+      await this.channel.send({
+        type: 'broadcast',
+        event: 'finish',
+        payload,
+      });
+    }
   }
 
-  public async leaveRoom(): Promise<void> {
+  private async teardownChannelOnly(): Promise<void> {
     if (this.channel && supabase) {
       try {
         await this.channel.untrack();
@@ -265,5 +511,21 @@ export class MultiplayerManager {
       }
       this.channel = null;
     }
+  }
+
+  public async leaveRoom(explicit = true): Promise<void> {
+    if (explicit && this.channel && !this.isSolo) {
+      try {
+        await this.channel.send({
+          type: 'broadcast',
+          event: 'player_leave',
+          payload: { id: this.localId },
+        });
+      } catch {
+        // Ignore broadcast errors during exit
+      }
+    }
+    await this.teardownChannelOnly();
+    this.clearAllGraceTimers();
   }
 }

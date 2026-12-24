@@ -1,10 +1,12 @@
 import {
   KART_COLOR_PRESETS,
+  type ChatMessage,
   type GamePhase,
   type HudSnapshot,
   type LeaderboardRow,
   type PlayerMeta,
   type RaceResult,
+  type RoomToastEvent,
   type TuningConfig,
 } from '../types';
 import { computeDerivedStats, TUNING_PRESETS } from '../game/tuning';
@@ -29,6 +31,7 @@ export interface AppUIActions {
   onRespawn: () => void;
   onCycleCamera: () => void;
   onToggleMute: () => boolean;
+  onSendChat: (text: string) => void;
   onTouchInput: (control: 'left' | 'right' | 'gas' | 'brake', pressed: boolean) => void;
   onLoadLeaderboard: (tab: 'points' | 'fastest_lap') => Promise<{ rows: LeaderboardRow[]; source: 'supabase' | 'local' }>;
   onRematchGarage: () => void;
@@ -108,6 +111,12 @@ export class AppUI {
   private loadingOverlay: HTMLElement;
   private stageContainer: HTMLElement;
   private iosInstallModal: HTMLElement;
+  private roomToastStack: HTMLElement;
+  private chatPreviewStack: HTMLElement;
+  private chatDrawer: HTMLElement;
+  private chatMessages: ChatMessage[] = [];
+  private chatOpen = false;
+  private unreadChatCount = 0;
   private hasRenderedStage = false;
   private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
   private installedApp = false;
@@ -150,6 +159,54 @@ export class AppUI {
     this.stageContainer = document.createElement('div');
     this.stageContainer.className = 'ui-stage';
     this.root.appendChild(this.stageContainer);
+
+    // Persistent Among Us-style Join / Leave frosted toast stack (pointer-events: none)
+    this.roomToastStack = document.createElement('div');
+    this.roomToastStack.className = 'room-toast-stack';
+    this.root.appendChild(this.roomToastStack);
+
+    // Persistent floating race chat previews (shown for 4s when chat drawer is closed during race)
+    this.chatPreviewStack = document.createElement('div');
+    this.chatPreviewStack.className = 'chat-preview-stack';
+    this.root.appendChild(this.chatPreviewStack);
+
+    // Persistent collapsible Group Chat Drawer (works across Lobby, Garage & Race without interrupting renders!)
+    this.chatDrawer = document.createElement('div');
+    this.chatDrawer.className = 'glass-strong chat-drawer';
+    this.chatDrawer.style.display = 'none';
+    this.chatDrawer.innerHTML = `
+      <div class="chat-drawer-head">
+        <span style="font-size:13px;font-weight:900;font-style:italic;text-transform:uppercase;letter-spacing:-0.01em;">Room Chat</span>
+        <button id="btn-chat-close" class="icon-btn" style="width:28px;height:28px;font-size:13px;" aria-label="Close Chat">✕</button>
+      </div>
+      <div id="chat-messages-list" class="chat-messages-list">
+        <div class="chat-empty">No messages yet. Say hi to the grid!</div>
+      </div>
+      <form id="chat-form" class="chat-form">
+        <input id="chat-input" class="text-input chat-input" type="text" maxlength="140" placeholder="Message room..." autocomplete="off" />
+        <button type="submit" class="btn btn-primary chat-send-btn">Send</button>
+      </form>
+    `;
+    this.chatDrawer.querySelector('#btn-chat-close')?.addEventListener('click', () => {
+      this.setChatOpen(false);
+    });
+    const chatForm = this.chatDrawer.querySelector<HTMLFormElement>('#chat-form');
+    const chatInput = this.chatDrawer.querySelector<HTMLInputElement>('#chat-input');
+    chatForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!chatInput) return;
+      const text = chatInput.value.trim();
+      if (!text) return;
+      chatInput.value = '';
+      this.actions.onSendChat(text);
+    });
+    chatInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        chatInput.blur();
+        this.setChatOpen(false);
+      }
+    });
+    this.root.appendChild(this.chatDrawer);
 
     // Keep fullscreen button icon synced across screens with a single listener
     const syncFullscreenBtn = () => {
@@ -221,6 +278,145 @@ export class AppUI {
       </div>
     `;
     this.root.appendChild(this.loadingOverlay);
+  }
+
+  public clearChat(): void {
+    this.chatMessages = [];
+    this.unreadChatCount = 0;
+    this.setChatOpen(false);
+    this.renderChatMessages();
+    this.chatPreviewStack.innerHTML = '';
+  }
+
+  public addChatMessage(msg: ChatMessage): void {
+    this.chatMessages.push(msg);
+    if (this.chatMessages.length > 60) {
+      this.chatMessages.shift();
+    }
+    this.renderChatMessages();
+
+    if (!this.chatOpen) {
+      if (msg.senderId !== this.localId) {
+        this.unreadChatCount = Math.min(99, this.unreadChatCount + 1);
+        this.syncChatBadge();
+      }
+      if (this.phase === 'countdown' || this.phase === 'racing') {
+        this.spawnFloatingChatPreview(msg);
+      }
+    }
+  }
+
+  public showRoomToast(evt: RoomToastEvent): void {
+    const toast = document.createElement('div');
+    toast.className = 'glass-strong room-toast';
+    const verb = evt.type === 'join' ? 'joined the room' : 'left the room';
+    toast.innerHTML = `
+      <span class="player-dot" style="background:${escapeHtml(evt.color)}"></span>
+      <span><strong>${escapeHtml(evt.playerName)}</strong> ${verb}</span>
+    `;
+    this.roomToastStack.appendChild(toast);
+
+    // Keep max 4 visible toasts cleanly stacked
+    while (this.roomToastStack.children.length > 4) {
+      this.roomToastStack.firstElementChild?.remove();
+    }
+
+    window.setTimeout(() => {
+      toast.classList.add('fade-out');
+      window.setTimeout(() => toast.remove(), 350);
+    }, 3600);
+  }
+
+  private spawnFloatingChatPreview(msg: ChatMessage): void {
+    const pill = document.createElement('div');
+    pill.className = 'glass chat-preview-pill';
+    pill.innerHTML = `
+      <span class="player-dot" style="background:${escapeHtml(msg.color)}"></span>
+      <span class="chat-preview-sender">${escapeHtml(msg.senderName)}:</span>
+      <span class="chat-preview-text">${escapeHtml(msg.text)}</span>
+    `;
+    this.chatPreviewStack.appendChild(pill);
+
+    while (this.chatPreviewStack.children.length > 3) {
+      this.chatPreviewStack.firstElementChild?.remove();
+    }
+
+    window.setTimeout(() => {
+      pill.classList.add('fade-out');
+      window.setTimeout(() => pill.remove(), 350);
+    }, 4000);
+  }
+
+  private setChatOpen(open: boolean): void {
+    this.chatOpen = open;
+    this.chatDrawer.style.display = open ? 'flex' : 'none';
+    if (open) {
+      this.unreadChatCount = 0;
+      this.syncChatBadge();
+      this.renderChatMessages();
+      if (!this.touchMode) {
+        const input = this.chatDrawer.querySelector<HTMLInputElement>('#chat-input');
+        input?.focus();
+      }
+    } else {
+      const input = this.chatDrawer.querySelector<HTMLInputElement>('#chat-input');
+      input?.blur();
+    }
+  }
+
+  private renderChatMessages(): void {
+    const list = this.chatDrawer.querySelector('#chat-messages-list');
+    if (!list) return;
+    if (this.chatMessages.length === 0) {
+      list.innerHTML = `<div class="chat-empty">No messages yet. Say hi to the grid!</div>`;
+      return;
+    }
+    list.innerHTML = this.chatMessages
+      .map(
+        (m) => `
+      <div class="chat-msg ${m.senderId === this.localId ? 'chat-msg-me' : ''}">
+        <div class="chat-msg-meta">
+          <span class="player-dot" style="background:${escapeHtml(m.color)}"></span>
+          <span class="chat-msg-sender">${escapeHtml(m.senderName)}</span>
+        </div>
+        <div class="chat-msg-body">${escapeHtml(m.text)}</div>
+      </div>`
+      )
+      .join('');
+    list.scrollTop = list.scrollHeight;
+  }
+
+  private syncChatBadge(): void {
+    const badge = this.stageContainer.querySelector<HTMLElement>('#chat-unread-badge');
+    if (!badge) return;
+    if (this.unreadChatCount > 0) {
+      badge.textContent = String(this.unreadChatCount);
+      badge.style.display = 'inline-flex';
+    } else {
+      badge.style.display = 'none';
+    }
+  }
+
+  private chatIconSvg(): string {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`;
+  }
+
+  private chatButtonHtml(): string {
+    if (this.isSolo || !this.inRoom) return '';
+    const showBadge = this.unreadChatCount > 0 ? 'inline-flex' : 'none';
+    return `
+      <button id="btn-chat" class="icon-btn chat-toggle-btn" title="Room Chat" aria-label="Toggle Room Chat">
+        ${this.chatIconSvg()}
+        <span id="chat-unread-badge" class="chat-unread-badge" style="display:${showBadge};">${this.unreadChatCount}</span>
+      </button>
+    `;
+  }
+
+  private bindChatButton(): void {
+    const btn = this.stageContainer.querySelector('#btn-chat');
+    btn?.addEventListener('click', () => {
+      this.setChatOpen(!this.chatOpen);
+    });
   }
 
   public setLoadingProgress(pct: number, label: string): void {
@@ -652,6 +848,7 @@ export class AppUI {
             ${this.installIconSvg()}
             <span>Install App</span>
           </button>
+          ${this.chatButtonHtml()}
           ${this.fullscreenButtonHtml()}
           ${this.muteButtonHtml()}
         </div>
@@ -731,13 +928,14 @@ export class AppUI {
                 ${this.players
                   .map(
                     (p) => `
-                  <div class="player-row">
+                  <div class="player-row" style="${p.away ? 'opacity:0.65;' : ''}">
                     <span style="display:inline-flex;align-items:center;gap:8px;">
                       <span class="player-dot" style="background:${escapeHtml(p.color)}"></span>
                       <span>${escapeHtml(p.name)}${p.id === this.localId ? ' (You)' : ''}</span>
                     </span>
                     <span style="display:inline-flex;gap:5px;align-items:center;">
                       <span class="mono" style="font-size:11px;color:#64748b;">P${p.spawnIndex + 1}</span>
+                      ${p.away ? '<span class="badge badge-muted">Away</span>' : ''}
                       ${p.isHost ? '<span class="badge badge-gold">Host</span>' : ''}
                     </span>
                   </div>`
@@ -762,6 +960,7 @@ export class AppUI {
 
     this.bindMuteButton();
     this.bindFullscreenButton();
+    this.bindChatButton();
     this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
       void this.handleInstallClick();
     });
@@ -849,6 +1048,7 @@ export class AppUI {
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
+          ${this.chatButtonHtml()}
           ${this.fullscreenButtonHtml()}
           ${this.muteButtonHtml()}
           <button id="btn-back-lobby" class="btn btn-ghost glass">Lobby</button>
@@ -955,6 +1155,7 @@ export class AppUI {
 
     this.bindMuteButton();
     this.bindFullscreenButton();
+    this.bindChatButton();
     this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
       void this.handleInstallClick();
     });
@@ -1036,6 +1237,7 @@ export class AppUI {
         </div>
 
         <div class="hud-top-right">
+          ${this.chatButtonHtml()}
           <button id="btn-hud-camera" class="icon-btn" title="Switch Camera View (C)" aria-label="Switch Camera View">${this.cameraIconSvg()}</button>
           <button id="btn-hud-respawn" class="icon-btn" title="Respawn at Last Checkpoint (R)" aria-label="Respawn">${this.respawnIconSvg()}</button>
           ${this.fullscreenButtonHtml()}
@@ -1120,6 +1322,7 @@ export class AppUI {
 
     this.bindMuteButton();
     this.bindFullscreenButton();
+    this.bindChatButton();
     this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
       void this.handleInstallClick();
     });
