@@ -84,12 +84,13 @@ export class ParticlePool {
   }
 
   public update(dt: number): void {
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.05);
     let dirty = false;
     for (let i = 0; i < this.maxCount; i++) {
       const p = this.particles[i];
       if (!p.active) continue;
       dirty = true;
-      p.age += dt;
+      p.age += safeDt;
       if (p.age >= p.life) {
         p.active = false;
         this.dummy.scale.set(0, 0, 0);
@@ -99,8 +100,8 @@ export class ParticlePool {
       }
 
       const t = p.age / p.life;
-      if (p.isSpark) p.vel.y -= 11.0 * dt;
-      p.pos.addScaledVector(p.vel, dt);
+      if (p.isSpark) p.vel.y -= 11.0 * safeDt;
+      p.pos.addScaledVector(p.vel, safeDt);
 
       const s = (p.scale0 + (p.scale1 - p.scale0) * t) * (1 - t * 0.45);
       this.dummy.position.copy(p.pos);

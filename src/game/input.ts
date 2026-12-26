@@ -28,6 +28,15 @@ export class InputManager {
   private smoothedSteer = 0;
   private prevGamepadRespawn = false;
   private prevGamepadCamera = false;
+  private readonly polledOutput: DrivingInput = {
+    steer: 0,
+    rawSteer: 0,
+    throttle: 0,
+    brake: 0,
+    drift: false,
+    respawnPressed: false,
+    cameraPressed: false,
+  };
 
   constructor() {
     window.addEventListener('keydown', this.onKeyDown);
@@ -91,21 +100,21 @@ export class InputManager {
    * @param speedNorm Normalized speed (0 = standstill, 1 = top speed) for high-speed stability damping
    */
   public poll(dt: number, speedNorm = 0): DrivingInput {
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.05);
     // Completely disable driving/camera/respawn shortcuts whenever a text/chat input is focused!
     if (this.isTypingInInput()) {
       this.keys.clear();
       this.respawnQueued = false;
       this.cameraQueued = false;
-      this.smoothedSteer += (0 - this.smoothedSteer) * (1 - Math.exp(-16 * dt));
-      return {
-        steer: Math.abs(this.smoothedSteer) < 0.004 ? 0 : this.smoothedSteer,
-        rawSteer: 0,
-        throttle: 0,
-        brake: 0,
-        drift: false,
-        respawnPressed: false,
-        cameraPressed: false,
-      };
+      this.smoothedSteer += (0 - this.smoothedSteer) * (1 - Math.exp(-16 * safeDt));
+      this.polledOutput.steer = Math.abs(this.smoothedSteer) < 0.004 ? 0 : this.smoothedSteer;
+      this.polledOutput.rawSteer = 0;
+      this.polledOutput.throttle = 0;
+      this.polledOutput.brake = 0;
+      this.polledOutput.drift = false;
+      this.polledOutput.respawnPressed = false;
+      this.polledOutput.cameraPressed = false;
+      return this.polledOutput;
     }
 
     let rawSteer = 0;
@@ -179,7 +188,7 @@ export class InputManager {
     const turnInRate = 14.0 - Math.max(0, Math.min(1, speedNorm)) * 7.2;
     const rate = Math.abs(rawSteer) < 0.04 ? 19.0 : isReversingDir ? 18.0 : turnInRate;
 
-    this.smoothedSteer += (rawSteer - this.smoothedSteer) * (1 - Math.exp(-rate * dt));
+    this.smoothedSteer += (rawSteer - this.smoothedSteer) * (1 - Math.exp(-rate * safeDt));
     if (Math.abs(this.smoothedSteer) < 0.004 && rawSteer === 0) {
       this.smoothedSteer = 0;
     }
@@ -189,15 +198,14 @@ export class InputManager {
     const cameraPressed = this.cameraQueued;
     this.cameraQueued = false;
 
-    return {
-      steer: this.smoothedSteer,
-      rawSteer,
-      throttle,
-      brake,
-      drift,
-      respawnPressed,
-      cameraPressed,
-    };
+    this.polledOutput.steer = this.smoothedSteer;
+    this.polledOutput.rawSteer = rawSteer;
+    this.polledOutput.throttle = throttle;
+    this.polledOutput.brake = brake;
+    this.polledOutput.drift = drift;
+    this.polledOutput.respawnPressed = respawnPressed;
+    this.polledOutput.cameraPressed = cameraPressed;
+    return this.polledOutput;
   }
 
   public dispose(): void {

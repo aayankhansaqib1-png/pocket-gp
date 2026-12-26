@@ -79,9 +79,9 @@ export interface ProceduralTrackData {
   spawns: TrackMarker[];      // 12 staggered 2x2 starting grid slots behind start/finish
   showcasePose: { position: THREE.Vector3; yaw: number };
   minimapTrack: MinimapTrackData;
-  /** Fast exact closest-point lookup onto the spline */
-  queryPoint: (x: number, z: number, hintIndex?: number) => TrackQueryResult;
-  /** Fast surface-only lookup for individual wheel positions */
+  /** Fast exact closest-point lookup onto the spline (pass reusable `out` for zero GC) */
+  queryPoint: (x: number, z: number, hintIndex?: number, out?: TrackQueryResult) => TrackQueryResult;
+  /** Fast zero-allocation surface-only lookup for individual wheel positions */
   querySurface: (x: number, z: number, hintIndex?: number) => TrackSurfaceType;
 }
 
@@ -583,10 +583,10 @@ export function buildProceduralGrandPrixTrack(): ProceduralTrackData {
     });
   }
 
-  // 3. Build O(1) Spatial Hash Grid for instant closest-point spline queries
+  // 3. Build O(1) Spatial Hash Grid with packed numeric keys (zero string/object GC!)
   const CELL_SIZE = 28;
-  const spatialGrid = new Map<string, number[]>();
-  const cellKey = (cx: number, cz: number) => `${cx},${cz}`;
+  const spatialGrid = new Map<number, number[]>();
+  const cellKey = (cx: number, cz: number) => (cx + 32768) * 65536 + (cz + 32768);
   for (let i = 0; i < N; i++) {
     const sp = orderedSamples[i];
     const cx = Math.floor(sp.x / CELL_SIZE);
@@ -603,20 +603,6 @@ export function buildProceduralGrandPrixTrack(): ProceduralTrackData {
       }
     }
   }
-
-  const evalCandidate = (i: number, x: number, z: number) => {
-    const a = orderedSamples[i];
-    const b = orderedSamples[(i + 1) % N];
-    const abx = b.x - a.x;
-    const abz = b.z - a.z;
-    const abLenSq = abx * abx + abz * abz || 1;
-    const alpha = THREE.MathUtils.clamp(((x - a.x) * abx + (z - a.z) * abz) / abLenSq, 0, 1);
-    const px = a.x + abx * alpha;
-    const pz = a.z + abz * alpha;
-    const dx = x - px;
-    const dz = z - pz;
-    return { distSq: dx * dx + dz * dz, alpha, px, pz, a, b };
-  };
 
   const classifySurface = (sp: SplineSample, lateral: number): TrackSurfaceType => {
     const absLat = Math.abs(lateral);
@@ -643,24 +629,58 @@ export function buildProceduralGrandPrixTrack(): ProceduralTrackData {
     return 'grass';
   };
 
-  const queryPoint = (x: number, z: number, hintIndex?: number): TrackQueryResult => {
+  const surfaceScratch: TrackQueryResult = {
+    sampleIndex: 0,
+    s: 0,
+    t: 0,
+    centerX: 0,
+    centerY: 0,
+    centerZ: 0,
+    tx: 0,
+    tz: -1,
+    rx: 1,
+    rz: 0,
+    lateralOffset: 0,
+    leftWallDist: TRACK_HALF_WIDTH + 8,
+    rightWallDist: TRACK_HALF_WIDTH + 8,
+    surface: 'asphalt',
+  };
+
+  const queryPoint = (
+    x: number,
+    z: number,
+    hintIndex?: number,
+    out?: TrackQueryResult
+  ): TrackQueryResult => {
     let bestIdx = 0;
     let bestDistSq = Infinity;
     let bestAlpha = 0;
     let bestPx = orderedSamples[0].x;
     let bestPz = orderedSamples[0].z;
 
-    // Fast local window check around previous frame's hint index first!
+    // Fast local window check around previous frame's hint index first (zero allocations!)
     if (hintIndex !== undefined && hintIndex >= 0 && hintIndex < N) {
       for (let off = -14; off <= 14; off++) {
         const idx = (hintIndex + off + N) % N;
-        const c = evalCandidate(idx, x, z);
-        if (c.distSq < bestDistSq) {
-          bestDistSq = c.distSq;
+        const a = orderedSamples[idx];
+        const b = orderedSamples[(idx + 1) % N];
+        const abx = b.x - a.x;
+        const abz = b.z - a.z;
+        const abLenSq = abx * abx + abz * abz || 1;
+        let alpha = ((x - a.x) * abx + (z - a.z) * abz) / abLenSq;
+        if (alpha < 0) alpha = 0;
+        else if (alpha > 1) alpha = 1;
+        const px = a.x + abx * alpha;
+        const pz = a.z + abz * alpha;
+        const dx = x - px;
+        const dz = z - pz;
+        const distSq = dx * dx + dz * dz;
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
           bestIdx = idx;
-          bestAlpha = c.alpha;
-          bestPx = c.px;
-          bestPz = c.pz;
+          bestAlpha = alpha;
+          bestPx = px;
+          bestPz = pz;
         }
       }
     }
@@ -673,24 +693,48 @@ export function buildProceduralGrandPrixTrack(): ProceduralTrackData {
       if (bucket && bucket.length > 0) {
         for (let k = 0; k < bucket.length; k++) {
           const idx = bucket[k];
-          const c = evalCandidate(idx, x, z);
-          if (c.distSq < bestDistSq) {
-            bestDistSq = c.distSq;
+          const a = orderedSamples[idx];
+          const b = orderedSamples[(idx + 1) % N];
+          const abx = b.x - a.x;
+          const abz = b.z - a.z;
+          const abLenSq = abx * abx + abz * abz || 1;
+          let alpha = ((x - a.x) * abx + (z - a.z) * abz) / abLenSq;
+          if (alpha < 0) alpha = 0;
+          else if (alpha > 1) alpha = 1;
+          const px = a.x + abx * alpha;
+          const pz = a.z + abz * alpha;
+          const dx = x - px;
+          const dz = z - pz;
+          const distSq = dx * dx + dz * dz;
+          if (distSq < bestDistSq) {
+            bestDistSq = distSq;
             bestIdx = idx;
-            bestAlpha = c.alpha;
-            bestPx = c.px;
-            bestPz = c.pz;
+            bestAlpha = alpha;
+            bestPx = px;
+            bestPz = pz;
           }
         }
       } else {
         for (let idx = 0; idx < N; idx += 3) {
-          const c = evalCandidate(idx, x, z);
-          if (c.distSq < bestDistSq) {
-            bestDistSq = c.distSq;
+          const a = orderedSamples[idx];
+          const b = orderedSamples[(idx + 1) % N];
+          const abx = b.x - a.x;
+          const abz = b.z - a.z;
+          const abLenSq = abx * abx + abz * abz || 1;
+          let alpha = ((x - a.x) * abx + (z - a.z) * abz) / abLenSq;
+          if (alpha < 0) alpha = 0;
+          else if (alpha > 1) alpha = 1;
+          const px = a.x + abx * alpha;
+          const pz = a.z + abz * alpha;
+          const dx = x - px;
+          const dz = z - pz;
+          const distSq = dx * dx + dz * dz;
+          if (distSq < bestDistSq) {
+            bestDistSq = distSq;
             bestIdx = idx;
-            bestAlpha = c.alpha;
-            bestPx = c.px;
-            bestPz = c.pz;
+            bestAlpha = alpha;
+            bestPx = px;
+            bestPz = pz;
           }
         }
       }
@@ -710,6 +754,25 @@ export function buildProceduralGrandPrixTrack(): ProceduralTrackData {
     const leftWallDist = a.leftWallDist + (b.leftWallDist - a.leftWallDist) * bestAlpha;
     const rightWallDist = a.rightWallDist + (b.rightWallDist - a.rightWallDist) * bestAlpha;
     const s = ((bestIdx + bestAlpha) * ds) % totalLength;
+    const surface = classifySurface(bestAlpha > 0.5 ? b : a, lateralOffset);
+
+    if (out) {
+      out.sampleIndex = bestIdx;
+      out.s = s;
+      out.t = s / totalLength;
+      out.centerX = bestPx;
+      out.centerY = 0;
+      out.centerZ = bestPz;
+      out.tx = tx;
+      out.tz = tz;
+      out.rx = rx;
+      out.rz = rz;
+      out.lateralOffset = lateralOffset;
+      out.leftWallDist = leftWallDist;
+      out.rightWallDist = rightWallDist;
+      out.surface = surface;
+      return out;
+    }
 
     return {
       sampleIndex: bestIdx,
@@ -725,12 +788,12 @@ export function buildProceduralGrandPrixTrack(): ProceduralTrackData {
       lateralOffset,
       leftWallDist,
       rightWallDist,
-      surface: classifySurface(bestAlpha > 0.5 ? b : a, lateralOffset),
+      surface,
     };
   };
 
   const querySurface = (x: number, z: number, hintIndex?: number): TrackSurfaceType => {
-    return queryPoint(x, z, hintIndex).surface;
+    return queryPoint(x, z, hintIndex, surfaceScratch).surface;
   };
 
   // 4. Build Three.js Visual Scene Graph (lightweight, crisp, mobile 60 FPS!)

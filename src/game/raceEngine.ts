@@ -16,6 +16,7 @@ import {
   type TuningConfig,
 } from '../types';
 import { type LoadedGameAssets, type TrackMarker } from './assets';
+import type { TrackQueryResult } from '../track/proceduralTrack';
 import { KartRig } from './kartRig';
 import { KartPhysics } from './physics';
 import { computeDerivedStats, DEFAULT_TUNING } from './tuning';
@@ -24,15 +25,39 @@ import { SoundEngine } from './audio';
 import { ParticlePool } from './particles';
 import type { FinishPayload, QualiLapPayload } from '../net/multiplayer';
 
+interface RemoteSnapshot {
+  receivedAt: number;
+  senderT: number;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  yaw: number;
+  steer: number;
+  speed: number;
+}
+
 interface RemoteRacer {
   id: string;
   name: string;
   color: string;
   rig: KartRig;
-  targetPos: THREE.Vector3;
-  targetQuat: THREE.Quaternion;
-  speed: number;
-  steer: number;
+  /** Pre-allocated rolling buffer of up to 6 snapshots ordered by local arrival time */
+  snapshots: RemoteSnapshot[];
+  snapshotCount: number;
+  lastSenderT: number;
+  renderYaw: number;
+  prevRenderYaw: number;
+  renderSpeed: number;
+  prevRenderSpeed: number;
+  renderSteer: number;
+  renderVx: number;
+  renderVz: number;
+  chassisYOffset: number;
+  rearWingPitchRad: number;
+  chassisPitchRad: number;
+  chassisRollRad: number;
   slip: number;
   lap: number;
   cp: number;
@@ -43,13 +68,16 @@ interface RemoteRacer {
   qualiBestMs: number;
   qualiLaps: number;
   lastSeenAt: number;
+  dustAccum: number;
 }
 
 export interface RaceEngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
   onLocalFinish: (result: { totalTimeMs: number; bestLapMs: number; topSpeedKmh: number; results: RaceResult[] }) => void;
   onLocalQualiLap?: (payload: QualiLapPayload) => void;
-  onSendTelemetry: (packet: TelemetryPacket) => void;
+  onCountdownGo?: () => void;
+  onSendTelemetry: (packet: TelemetryPacket, isGarage: boolean) => void;
+  isRemoteAllowed?: (playerId: string) => boolean;
   getMirrorBezelRect?: () => DOMRect | null;
 }
 
@@ -57,6 +85,44 @@ const POINTS_TABLE = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
 const BASE_RACE_FOV = 60;
 const MAX_RACE_FOV = 72;
 const CAMERA_ORDER: CameraMode[] = ['chase', 'close', 'fpp', 'tcam'];
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+
+// 100ms Snapshot Interpolation + Damped Extrapolation constants
+const SNAPSHOT_BUFFER_CAP = 6;
+const INTERP_DELAY_MS = 100;
+const MAX_EXTRAPOLATION_MS = 300;
+const EXTRAP_DAMPING_K = 3.2;
+const SNAP_DIVERGENCE_M = 8.0;
+const SNAP_DIVERGENCE_SQ = SNAP_DIVERGENCE_M * SNAP_DIVERGENCE_M;
+
+// Multiplayer collision & start ghosting constants
+const START_GHOST_DURATION_SEC = 2.0;
+const KART_CONTACT_RADIUS = 0.88;
+const KART_MIN_CONTACT_DIST = KART_CONTACT_RADIUS * 2;
+const KART_MIN_CONTACT_DIST_SQ = KART_MIN_CONTACT_DIST * KART_MIN_CONTACT_DIST;
+
+function shortestAngleDelta(from: number, to: number): number {
+  return Math.atan2(Math.sin(to - from), Math.cos(to - from));
+}
+
+function createEmptySnapshots(): RemoteSnapshot[] {
+  const arr: RemoteSnapshot[] = [];
+  for (let i = 0; i < SNAPSHOT_BUFFER_CAP; i++) {
+    arr.push({
+      receivedAt: 0,
+      senderT: 0,
+      x: 0,
+      y: 0,
+      z: 0,
+      vx: 0,
+      vz: 0,
+      yaw: 0,
+      steer: 0,
+      speed: 0,
+    });
+  }
+  return arr;
+}
 
 export class RaceEngine {
   private readonly container: HTMLElement;
@@ -128,11 +194,12 @@ export class RaceEngine {
   private checkpointFlashTimer = 0;
   private lastSpeedNorm = 0;
 
-  // Countdown state
+  // Countdown & start ghosting state
   private countdownTimer = 0;
   private lastCountdownStep = -1;
   private countdownValue: number | 'GO' | null = null;
   private goBannerTimer = 0;
+  private raceGoElapsedSec = 0;
 
   // Dynamic chase / multi-camera state (Chase, Close Action, FPP Helmet, T-Cam)
   private cameraMode: CameraMode = 'chase';
@@ -158,6 +225,51 @@ export class RaceEngine {
   private readonly tmpProxFwd = new THREE.Vector3();
   private readonly tmpProxRight = new THREE.Vector3();
   private readonly tmpProxRel = new THREE.Vector3();
+  private readonly tmpRemoteQuat = new THREE.Quaternion();
+  private readonly tmpProgressQuery: TrackQueryResult = {
+    sampleIndex: 0,
+    s: 0,
+    t: 0,
+    centerX: 0,
+    centerY: 0,
+    centerZ: 0,
+    tx: 0,
+    tz: -1,
+    rx: 1,
+    rz: 0,
+    lateralOffset: 0,
+    leftWallDist: 15,
+    rightWallDist: 15,
+    surface: 'asphalt',
+  };
+  private readonly tmpProximity: ProximityAlert = {
+    left: 'none',
+    center: 'none',
+    right: 'none',
+  };
+  private readonly tmpTelemetryPacket: TelemetryPacket = {
+    id: 'local',
+    name: 'Driver',
+    color: '#0e5fd8',
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vz: 0,
+    yaw: 0,
+    steer: 0,
+    speed: 0,
+    lap: 1,
+    sector: 0,
+    t: 0,
+    sl: 0,
+    prog: 0,
+    fin: false,
+    finMs: 0,
+    bestMs: 0,
+    rh: 50,
+    rw: 50,
+  };
 
   private animFrameId = 0;
   private lastFrameTime = performance.now();
@@ -272,11 +384,19 @@ export class RaceEngine {
     window.addEventListener('resize', this.onViewportResize);
     window.addEventListener('orientationchange', this.onViewportResize);
     window.visualViewport?.addEventListener('resize', this.onViewportResize);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
   }
+
+  private onVisibilityChange = (): void => {
+    if (document.visibilityState === 'visible') {
+      // Prevent huge delta-time spike immediately after returning from background/app-switch
+      this.lastFrameTime = performance.now();
+    }
+  };
 
   private applyRendererResize(): void {
     const w = window.innerWidth || this.container.clientWidth || 1;
@@ -340,24 +460,28 @@ export class RaceEngine {
     this.localRig.applyTuningVisuals(this.derivedStats);
   }
 
-  public setPhase(next: GamePhase, spawnIndex = 0, qualiEndsAtMs = 0): void {
+  public setPhase(next: GamePhase, spawnIndex = 0, timingParam = 0): void {
     this.phase = next;
 
     if (next === 'lobby' || next === 'garage') {
       this.sound.updateDriving(false, 0, 0, 0, 0, 0, false);
       this.localRig.setDriverHeadVisible(true);
+      this.resetSessionState(next === 'lobby');
       this.placeKartInShowcase();
       this.orbitDist = next === 'garage' ? 3.55 : 3.75;
       this.orbitPitch = next === 'garage' ? 0.24 : 0.26;
     } else if (next === 'qualifying') {
-      this.beginQualifyingSession(spawnIndex, qualiEndsAtMs);
+      this.beginQualifyingSession(spawnIndex, timingParam);
     } else if (next === 'quali_results') {
       this.sound.updateDriving(false, 0, 0, 0, 0, 0, false);
       this.localRig.setDriverHeadVisible(true);
       this.orbitDist = 3.9;
       this.orbitPitch = 0.25;
     } else if (next === 'countdown') {
-      this.beginRaceCountdown(spawnIndex);
+      const countdownSec = timingParam > 0 ? timingParam : 3.2;
+      this.beginRaceCountdown(spawnIndex, countdownSec);
+    } else if (next === 'racing') {
+      this.enterRacingCatchUp(spawnIndex, timingParam);
     } else if (next === 'podium') {
       this.sound.updateDriving(false, 0, 0, 0, 0, 0, false);
       this.localRig.setDriverHeadVisible(true);
@@ -370,6 +494,91 @@ export class RaceEngine {
     for (const rem of this.remotes.values()) {
       rem.rig.root.visible = showRemotes;
     }
+  }
+
+  /**
+   * Cleanly resets lap, checkpoint, finish, qualifying, and remote snapshot history
+   * so back-to-back multiplayer races / rematches never carry stale state or ghost trails.
+   */
+  public resetSessionState(clearRemotesData = false): void {
+    this.currentLap = 1;
+    this.nextCpIndex = 0;
+    this.bestLapMs = null;
+    this.localFinished = false;
+    this.localFinishTotalMs = 0;
+    this.raceTopSpeedKmh = 0;
+    this.raceGoElapsedSec = 0;
+    this.qualiCompletedLaps = 0;
+    this.qualiBestLapMs = null;
+    this.qualiSectorTimesMs = [];
+    this.countdownTimer = 0;
+    this.countdownValue = null;
+    this.goBannerTimer = 0;
+    this.checkpointFlash = null;
+    this.checkpointFlashTimer = 0;
+    this.remoteFinishTimes.clear();
+    this.remoteQualiTimes.clear();
+
+    for (const rem of this.remotes.values()) {
+      rem.snapshotCount = 0;
+      rem.lastSenderT = 0;
+      rem.renderSpeed = 0;
+      rem.prevRenderSpeed = 0;
+      rem.renderSteer = 0;
+      rem.renderVx = 0;
+      rem.renderVz = 0;
+      rem.chassisPitchRad = 0;
+      rem.chassisRollRad = 0;
+      rem.slip = 0;
+      rem.lap = 1;
+      rem.cp = 0;
+      rem.prog = 0;
+      rem.finished = false;
+      rem.finishMs = 0;
+      rem.bestLapMs = 0;
+      rem.qualiBestMs = 0;
+      rem.qualiLaps = 0;
+    }
+
+    if (clearRemotesData) {
+      // Keep remote rigs only if still in active room via syncLobbyPlayers
+      this.lastSpeedNorm = 0;
+      this.camSwing = 0;
+    }
+  }
+
+  public removeRemotePlayer(playerId: string): void {
+    const rem = this.remotes.get(playerId);
+    if (rem) {
+      this.scene.remove(rem.rig.root);
+      rem.rig.dispose();
+      this.remotes.delete(playerId);
+    }
+    this.remoteFinishTimes.delete(playerId);
+    this.remoteQualiTimes.delete(playerId);
+  }
+
+  public clearAllRemotes(): void {
+    for (const rem of this.remotes.values()) {
+      this.scene.remove(rem.rig.root);
+      rem.rig.dispose();
+    }
+    this.remotes.clear();
+    this.remoteFinishTimes.clear();
+    this.remoteQualiTimes.clear();
+  }
+
+  public haveAllActiveRacersFinished(activeIds: string[]): boolean {
+    if (!this.localFinished) return false;
+    for (const id of activeIds) {
+      if (id === this.localId) continue;
+      const fin = this.remoteFinishTimes.has(id);
+      const rem = this.remotes.get(id);
+      if (!fin && !(rem && rem.finished)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   public toggleMirror(): boolean {
@@ -423,6 +632,7 @@ export class RaceEngine {
     this.bestLapMs = null;
     this.localFinished = false;
     this.localFinishTotalMs = 0;
+    this.raceGoElapsedSec = 0;
     this.qualiEndsAtMs = qualiEndsAtMs;
     this.qualiCompletedLaps = 0;
     this.qualiBestLapMs = null;
@@ -431,6 +641,7 @@ export class RaceEngine {
     for (const rem of this.remotes.values()) {
       rem.qualiBestMs = 0;
       rem.qualiLaps = 0;
+      rem.snapshotCount = 0;
     }
 
     const nowMs = performance.now();
@@ -444,16 +655,16 @@ export class RaceEngine {
     this.checkpointFlashTimer = 2.2;
 
     this.applyCameraModeVisibility();
-    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.physics.quaternion);
-    this.camPos.copy(this.physics.position).addScaledVector(fwd, -5.6);
+    this.tmpVec.set(0, 0, -1).applyQuaternion(this.physics.quaternion);
+    this.camPos.copy(this.physics.position).addScaledVector(this.tmpVec, -5.6);
     this.camPos.y += 2.45;
-    this.camLook.copy(this.physics.position).addScaledVector(fwd, 5.5);
+    this.camLook.copy(this.physics.position).addScaledVector(this.tmpVec, 5.5);
     this.camLook.y += 0.72;
     this.camera.fov = BASE_RACE_FOV;
     this.camera.updateProjectionMatrix();
   }
 
-  private beginRaceCountdown(spawnIndex: number): void {
+  private beginRaceCountdown(spawnIndex: number, countdownSec = 3.2): void {
     const spawns = this.assets.spawns;
     const slot = spawns[spawnIndex % Math.max(1, spawns.length)] ?? this.assets.startFinish;
     this.physics.placeAtMarker(slot);
@@ -464,7 +675,7 @@ export class RaceEngine {
     this.localRig.root.position.copy(this.physics.position);
     this.localRig.root.quaternion.copy(this.physics.quaternion);
     this.localRig.applyTuningVisuals(this.derivedStats);
-    this.localRig.updateKinematics(0, 0, 0.1);
+    this.localRig.updateKinematics(0, 0, 0.05);
 
     this.currentLap = 1;
     this.nextCpIndex = 0;
@@ -472,22 +683,80 @@ export class RaceEngine {
     this.localFinished = false;
     this.localFinishTotalMs = 0;
     this.raceTopSpeedKmh = 0;
+    this.raceGoElapsedSec = 0;
     this.remoteFinishTimes.clear();
+    for (const rem of this.remotes.values()) {
+      rem.finished = false;
+      rem.finishMs = 0;
+      rem.bestLapMs = 0;
+      rem.lap = 1;
+      rem.cp = 0;
+      rem.prog = 0;
+      rem.snapshotCount = 0;
+    }
     this.checkpointFlash = null;
     this.checkpointFlashTimer = 0;
 
-    // 3-2-1-GO sequence
-    this.countdownTimer = 3.2;
-    this.lastCountdownStep = 4;
-    this.countdownValue = 3;
+    // Synced 3-2-1-GO sequence
+    const clampedSec = THREE.MathUtils.clamp(countdownSec, 0.4, 3.5);
+    this.countdownTimer = clampedSec;
+    this.lastCountdownStep = Math.ceil(clampedSec) + 1;
+    this.countdownValue = Math.max(1, Math.min(3, Math.ceil(clampedSec)));
     this.goBannerTimer = 0;
 
     // Snap chase camera cleanly behind kart on starting grid and sync helmet visibility
     this.applyCameraModeVisibility();
-    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.physics.quaternion);
-    this.camPos.copy(this.physics.position).addScaledVector(fwd, -5.6);
+    this.tmpVec.set(0, 0, -1).applyQuaternion(this.physics.quaternion);
+    this.camPos.copy(this.physics.position).addScaledVector(this.tmpVec, -5.6);
     this.camPos.y += 2.45;
-    this.camLook.copy(this.physics.position).addScaledVector(fwd, 5.5);
+    this.camLook.copy(this.physics.position).addScaledVector(this.tmpVec, 5.5);
+    this.camLook.y += 0.72;
+    this.camera.fov = BASE_RACE_FOV;
+    this.camera.updateProjectionMatrix();
+  }
+
+  /**
+   * Force Catch-Up entry straight into active Racing if a client was stuck in Garage / Lobby
+   * while the host had already transitioned past countdown into racing.
+   */
+  private enterRacingCatchUp(spawnIndex: number, phaseStartedAtWallMs = 0): void {
+    const spawns = this.assets.spawns;
+    const slot = spawns[spawnIndex % Math.max(1, spawns.length)] ?? this.assets.startFinish;
+    this.physics.placeAtMarker(slot);
+    this.lastRespawnMarker = slot;
+    this.lastSpeedNorm = 0;
+    this.camSwing = 0;
+
+    this.localRig.root.position.copy(this.physics.position);
+    this.localRig.root.quaternion.copy(this.physics.quaternion);
+    this.localRig.applyTuningVisuals(this.derivedStats);
+    this.localRig.updateKinematics(0, 0, 0.05);
+
+    this.currentLap = 1;
+    this.nextCpIndex = 0;
+    this.bestLapMs = null;
+    this.localFinished = false;
+    this.localFinishTotalMs = 0;
+    this.raceTopSpeedKmh = 0;
+    this.raceGoElapsedSec = 0; // Give caught-up player full 2.0s start ghosting!
+    this.remoteFinishTimes.clear();
+
+    const nowPerf = performance.now();
+    const elapsedWallMs =
+      phaseStartedAtWallMs > 0 ? Math.max(0, Math.min(300_000, Date.now() - phaseStartedAtWallMs)) : 0;
+    this.raceStartTimeMs = nowPerf - elapsedWallMs;
+    this.lapStartTimeMs = nowPerf;
+    this.countdownTimer = 0;
+    this.countdownValue = 'GO';
+    this.goBannerTimer = 1.0;
+    this.checkpointFlash = 'RACE LIVE — GO!';
+    this.checkpointFlashTimer = 1.8;
+
+    this.applyCameraModeVisibility();
+    this.tmpVec.set(0, 0, -1).applyQuaternion(this.physics.quaternion);
+    this.camPos.copy(this.physics.position).addScaledVector(this.tmpVec, -5.6);
+    this.camPos.y += 2.45;
+    this.camLook.copy(this.physics.position).addScaledVector(this.tmpVec, 5.5);
     this.camLook.y += 0.72;
     this.camera.fov = BASE_RACE_FOV;
     this.camera.updateProjectionMatrix();
@@ -495,23 +764,35 @@ export class RaceEngine {
 
   public syncLobbyPlayers(players: PlayerMeta[]): void {
     const activeIds = new Set(players.map((p) => p.id));
-    for (const [id, remote] of this.remotes) {
+    for (const [id] of this.remotes) {
       if (!activeIds.has(id)) {
-        this.scene.remove(remote.rig.root);
-        remote.rig.dispose();
-        this.remotes.delete(id);
+        this.removeRemotePlayer(id);
       }
     }
+
+    const showRemotes =
+      this.phase === 'qualifying' ||
+      this.phase === 'countdown' ||
+      this.phase === 'racing' ||
+      this.phase === 'podium';
 
     for (const p of players) {
       if (p.id === this.localId) continue;
       let rem = this.remotes.get(p.id);
+      const rh = THREE.MathUtils.clamp((p.tuning?.rideHeight ?? 50) / 100, 0, 1);
+      const rw = THREE.MathUtils.clamp((p.tuning?.rearWing ?? 50) / 100, 0, 1);
+      const chassisYOffset = -0.042 + rh * 0.094;
+      const rearWingPitchRad = -0.10 + rw * 0.42;
+
       if (!rem) {
         const rig = new KartRig(this.assets.kartTemplate, p.color, true);
         rig.setNameplate(p.name, p.color);
-        const slot = this.assets.spawns[p.spawnIndex % Math.max(1, this.assets.spawns.length)] ?? this.assets.startFinish;
+        const slot =
+          this.assets.spawns[p.spawnIndex % Math.max(1, this.assets.spawns.length)] ??
+          this.assets.startFinish;
         rig.root.position.copy(slot.position);
         rig.root.quaternion.copy(slot.quaternion);
+        rig.applyRawTuningVisuals(chassisYOffset, rearWingPitchRad, 0, 0);
         this.scene.add(rig.root);
 
         rem = {
@@ -519,10 +800,20 @@ export class RaceEngine {
           name: p.name,
           color: p.color,
           rig,
-          targetPos: slot.position.clone(),
-          targetQuat: slot.quaternion.clone(),
-          speed: 0,
-          steer: 0,
+          snapshots: createEmptySnapshots(),
+          snapshotCount: 0,
+          lastSenderT: 0,
+          renderYaw: slot.yaw,
+          prevRenderYaw: slot.yaw,
+          renderSpeed: 0,
+          prevRenderSpeed: 0,
+          renderSteer: 0,
+          renderVx: 0,
+          renderVz: 0,
+          chassisYOffset,
+          rearWingPitchRad,
+          chassisPitchRad: 0,
+          chassisRollRad: 0,
           slip: 0,
           lap: 1,
           cp: 0,
@@ -533,79 +824,146 @@ export class RaceEngine {
           qualiBestMs: 0,
           qualiLaps: 0,
           lastSeenAt: performance.now(),
+          dustAccum: 0,
         };
         this.remotes.set(p.id, rem);
       } else {
         rem.name = p.name;
         rem.color = p.color;
+        rem.chassisYOffset = chassisYOffset;
+        rem.rearWingPitchRad = rearWingPitchRad;
         rem.rig.setColor(p.color);
         rem.rig.setNameplate(p.name, p.color);
+        // On grid/countdown before telemetry arrives, keep remote synced to assigned grid slot
+        if (this.phase === 'countdown' && rem.snapshotCount === 0) {
+          const slot =
+            this.assets.spawns[p.spawnIndex % Math.max(1, this.assets.spawns.length)] ??
+            this.assets.startFinish;
+          rem.rig.root.position.copy(slot.position);
+          rem.rig.root.quaternion.copy(slot.quaternion);
+          rem.renderYaw = slot.yaw;
+          rem.prevRenderYaw = slot.yaw;
+        }
       }
-      rem.rig.root.visible =
-      this.phase === 'qualifying' ||
-      this.phase === 'countdown' ||
-      this.phase === 'racing' ||
-      this.phase === 'podium';
+      rem.rig.root.visible = showRemotes;
     }
   }
 
   public ingestRemoteTelemetry(pkt: TelemetryPacket): void {
     if (pkt.id === this.localId) return;
+    if (this.callbacks.isRemoteAllowed && !this.callbacks.isRemoteAllowed(pkt.id)) return;
+
+    const nowMs = performance.now();
+    const rh = THREE.MathUtils.clamp((pkt.rh ?? 50) / 100, 0, 1);
+    const rw = THREE.MathUtils.clamp((pkt.rw ?? 50) / 100, 0, 1);
+    const chassisYOffset = -0.042 + rh * 0.094;
+    const rearWingPitchRad = -0.10 + rw * 0.42;
+
     let rem = this.remotes.get(pkt.id);
     if (!rem) {
       const rig = new KartRig(this.assets.kartTemplate, pkt.color, true);
       rig.setNameplate(pkt.name, pkt.color);
-      rig.root.position.set(pkt.p[0], pkt.p[1], pkt.p[2]);
-      rig.root.quaternion.set(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]);
+      rig.root.position.set(pkt.x, Math.max(0, pkt.y), pkt.z);
+      this.tmpRemoteQuat.setFromAxisAngle(WORLD_UP, pkt.yaw);
+      rig.root.quaternion.copy(this.tmpRemoteQuat);
+      rig.applyRawTuningVisuals(chassisYOffset, rearWingPitchRad, 0, 0);
       this.scene.add(rig.root);
+
       rem = {
         id: pkt.id,
         name: pkt.name,
         color: pkt.color,
         rig,
-        targetPos: new THREE.Vector3(pkt.p[0], pkt.p[1], pkt.p[2]),
-        targetQuat: new THREE.Quaternion(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]),
-        speed: pkt.v,
-        steer: pkt.st,
+        snapshots: createEmptySnapshots(),
+        snapshotCount: 0,
+        lastSenderT: 0,
+        renderYaw: pkt.yaw,
+        prevRenderYaw: pkt.yaw,
+        renderSpeed: pkt.speed,
+        prevRenderSpeed: pkt.speed,
+        renderSteer: pkt.steer,
+        renderVx: pkt.vx,
+        renderVz: pkt.vz,
+        chassisYOffset,
+        rearWingPitchRad,
+        chassisPitchRad: 0,
+        chassisRollRad: 0,
         slip: pkt.sl,
         lap: pkt.lap,
-        cp: pkt.cp,
+        cp: pkt.sector,
         prog: pkt.prog,
         finished: pkt.fin,
         finishMs: pkt.finMs,
         bestLapMs: pkt.bestMs,
         qualiBestMs: 0,
         qualiLaps: 0,
-        lastSeenAt: performance.now(),
+        lastSeenAt: nowMs,
+        dustAccum: 0,
       };
       this.remotes.set(pkt.id, rem);
     } else {
-      rem.targetPos.set(pkt.p[0], pkt.p[1], pkt.p[2]);
-      rem.targetQuat.set(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]);
-      rem.speed = pkt.v;
-      rem.steer = pkt.st;
+      // Discard out-of-order stale telemetry packets (allow reset if sender restarted tab)
+      if (
+        rem.lastSenderT > 0 &&
+        pkt.t < rem.lastSenderT &&
+        rem.lastSenderT - pkt.t < 10_000
+      ) {
+        return;
+      }
+      rem.chassisYOffset = chassisYOffset;
+      rem.rearWingPitchRad = rearWingPitchRad;
       rem.slip = pkt.sl;
       rem.lap = pkt.lap;
-      rem.cp = pkt.cp;
+      rem.cp = pkt.sector;
       rem.prog = pkt.prog;
       rem.finished = pkt.fin;
       rem.finishMs = pkt.finMs;
       rem.bestLapMs = pkt.bestMs;
-      rem.lastSeenAt = performance.now();
+      rem.lastSeenAt = nowMs;
     }
+
+    rem.lastSenderT = pkt.t;
+
+    // If rival jumped > 8m since last snapshot (e.g. respawn or grid reset), reset buffer & snap cleanly
+    if (rem.snapshotCount > 0) {
+      const prev = rem.snapshots[rem.snapshotCount - 1];
+      const dx = pkt.x - prev.x;
+      const dz = pkt.z - prev.z;
+      if (dx * dx + dz * dz > SNAP_DIVERGENCE_SQ) {
+        rem.snapshotCount = 0;
+        rem.rig.root.position.set(pkt.x, Math.max(0, pkt.y), pkt.z);
+        rem.renderYaw = pkt.yaw;
+        rem.prevRenderYaw = pkt.yaw;
+        this.tmpRemoteQuat.setFromAxisAngle(WORLD_UP, pkt.yaw);
+        rem.rig.root.quaternion.copy(this.tmpRemoteQuat);
+      }
+    }
+
+    // Append into pre-allocated rolling 6-snapshot buffer (zero heap allocation!)
+    if (rem.snapshotCount >= SNAPSHOT_BUFFER_CAP) {
+      const recycled = rem.snapshots.shift()!;
+      rem.snapshots.push(recycled);
+      rem.snapshotCount = SNAPSHOT_BUFFER_CAP;
+    } else {
+      rem.snapshotCount++;
+    }
+    const slot = rem.snapshots[rem.snapshotCount - 1];
+    slot.receivedAt = nowMs;
+    slot.senderT = pkt.t;
+    slot.x = pkt.x;
+    slot.y = Math.max(0, pkt.y);
+    slot.z = pkt.z;
+    slot.vx = pkt.vx;
+    slot.vz = pkt.vz;
+    slot.yaw = pkt.yaw;
+    slot.steer = pkt.steer;
+    slot.speed = pkt.speed;
 
     rem.rig.root.visible =
       this.phase === 'qualifying' ||
       this.phase === 'countdown' ||
       this.phase === 'racing' ||
       this.phase === 'podium';
-    const remStats = computeDerivedStats({
-      rideHeight: pkt.rh,
-      rearWing: pkt.rw,
-      finalDrive: 50,
-      tirePressure: 50,
-    });
-    rem.rig.applyTuningVisuals(remStats);
   }
 
   public recordRemoteFinish(payload: FinishPayload): void {
@@ -770,7 +1128,7 @@ export class RaceEngine {
   private computeProgressScore(lap: number, nextCpIdx: number, pos: THREE.Vector3): number {
     const cps = this.assets.checkpoints;
     const totalGates = cps.length + 1;
-    const q = this.assets.track.queryPoint(pos.x, pos.z);
+    const q = this.assets.track.queryPoint(pos.x, pos.z, undefined, this.tmpProgressQuery);
     // Use continuous spline progress bounded safely by checkpoint gates so anti-cut & gaps are rock-solid
     const gateMin = (nextCpIdx / totalGates) * this.assets.track.totalLength;
     const gateMax = ((nextCpIdx + 1) / totalGates) * this.assets.track.totalLength;
@@ -922,7 +1280,7 @@ export class RaceEngine {
       this.updateRacing(dt, now);
     }
 
-    this.updateRemoteKarts(dt);
+    this.updateRemoteKarts(dt, now);
     this.particles.update(dt);
 
     const focus = this.localRig.root.position;
@@ -1080,15 +1438,21 @@ export class RaceEngine {
         this.phase = 'racing';
         this.countdownValue = 'GO';
         this.goBannerTimer = 1.05;
+        this.raceGoElapsedSec = 0;
         this.raceStartTimeMs = nowMs;
         this.lapStartTimeMs = nowMs;
         this.sound.playCountdownBeep(true);
+        this.callbacks.onCountdownGo?.();
       }
     } else if (this.goBannerTimer > 0) {
       this.goBannerTimer -= dt;
       if (this.goBannerTimer <= 0) {
         this.countdownValue = null;
       }
+    }
+
+    if (this.phase === 'racing') {
+      this.raceGoElapsedSec += dt;
     }
 
     if (controls.respawnPressed && !controlsLocked) {
@@ -1105,6 +1469,18 @@ export class RaceEngine {
       this.assets.track,
       controlsLocked
     );
+
+    // Gentle, damped multiplayer car-to-car contact:
+    // Ghosted (no-collision) during Qualifying, Countdown, and the first 2.0s off the starting grid!
+    if (
+      this.phase === 'racing' &&
+      !this.localFinished &&
+      this.raceGoElapsedSec >= START_GHOST_DURATION_SEC &&
+      this.remotes.size > 0
+    ) {
+      this.resolveMultiplayerKartCollisions(nowMs);
+    }
+
     this.lastSpeedNorm = out.speedNorm;
     if (this.phase === 'racing' && out.speedKmh > this.raceTopSpeedKmh) {
       this.raceTopSpeedKmh = out.speedKmh;
@@ -1198,35 +1574,31 @@ export class RaceEngine {
       out.kerbRumbleIntensity
     );
 
-    // Broadcast 20 Hz throttled telemetry
+    // Broadcast 20 Hz throttled compact telemetry (reuses single pre-allocated packet object!)
     const prog = this.computeProgressScore(this.currentLap, this.nextCpIndex, out.position);
-    this.callbacks.onSendTelemetry({
-      id: this.localId,
-      name: this.localName,
-      color: this.localColor,
-      p: [
-        Math.round(out.position.x * 100) / 100,
-        Math.round(out.position.y * 100) / 100,
-        Math.round(out.position.z * 100) / 100,
-      ],
-      q: [
-        Math.round(out.quaternion.x * 1000) / 1000,
-        Math.round(out.quaternion.y * 1000) / 1000,
-        Math.round(out.quaternion.z * 1000) / 1000,
-        Math.round(out.quaternion.w * 1000) / 1000,
-      ],
-      v: Math.round(out.forwardSpeedMs * 10) / 10,
-      st: Math.round(out.steerAngleRad * 100) / 100,
-      sl: Math.round(out.slipIntensity * 100) / 100,
-      lap: this.currentLap,
-      cp: this.nextCpIndex,
-      prog: Math.round(prog),
-      fin: this.localFinished,
-      finMs: Math.round(this.localFinishTotalMs),
-      bestMs: Math.round(this.bestLapMs ?? 0),
-      rh: this.localTuning.rideHeight,
-      rw: this.localTuning.rearWing,
-    });
+    const pkt = this.tmpTelemetryPacket;
+    pkt.id = this.localId;
+    pkt.name = this.localName;
+    pkt.color = this.localColor;
+    pkt.x = Math.round(out.position.x * 100) / 100;
+    pkt.y = Math.round(out.position.y * 100) / 100;
+    pkt.z = Math.round(out.position.z * 100) / 100;
+    pkt.vx = Math.round(this.physics.velocity.x * 20) / 20;
+    pkt.vz = Math.round(this.physics.velocity.z * 20) / 20;
+    pkt.yaw = Math.round(this.physics.yaw * 1000) / 1000;
+    pkt.steer = Math.round(out.steerAngleRad * 100) / 100;
+    pkt.speed = Math.round(out.forwardSpeedMs * 10) / 10;
+    pkt.lap = this.currentLap;
+    pkt.sector = this.nextCpIndex;
+    pkt.t = Math.round(nowMs);
+    pkt.sl = Math.round(out.slipIntensity * 100) / 100;
+    pkt.prog = Math.round(prog);
+    pkt.fin = this.localFinished;
+    pkt.finMs = Math.round(this.localFinishTotalMs);
+    pkt.bestMs = Math.round(this.bestLapMs ?? 0);
+    pkt.rh = this.localTuning.rideHeight;
+    pkt.rw = this.localTuning.rearWing;
+    this.callbacks.onSendTelemetry(pkt, false);
 
     if (nowMs - this.lastHudEmit > 50) {
       this.lastHudEmit = nowMs;
@@ -1293,8 +1665,40 @@ export class RaceEngine {
     return out;
   }
 
+  private resolveMultiplayerKartCollisions(nowMs: number): void {
+    for (const rem of this.remotes.values()) {
+      if (!rem.rig.root.visible) continue;
+      // Ignore stale/disconnected remote ghosts
+      if (nowMs - rem.lastSeenAt > 1200) continue;
+
+      const dx = this.physics.position.x - rem.rig.root.position.x;
+      const dz = this.physics.position.z - rem.rig.root.position.z;
+      const distSq = dx * dx + dz * dz;
+      if (distSq >= KART_MIN_CONTACT_DIST_SQ || distSq < 1e-6) continue;
+
+      const dist = Math.sqrt(distSq);
+      const nx = dx / dist;
+      const nz = dz / dist;
+      const overlap = KART_MIN_CONTACT_DIST - dist;
+
+      const bumpStrength = this.physics.applySoftKartBump(
+        nx,
+        nz,
+        overlap,
+        rem.renderVx,
+        rem.renderVz
+      );
+      if (bumpStrength > 0.14) {
+        this.sound.playWallBump(bumpStrength * 0.65);
+      }
+    }
+  }
+
   private computeProximityAlert(): ProximityAlert {
-    const alert: ProximityAlert = { left: 'none', center: 'none', right: 'none' };
+    const alert = this.tmpProximity;
+    alert.left = 'none';
+    alert.center = 'none';
+    alert.right = 'none';
     if (this.remotes.size === 0) return alert;
 
     this.tmpProxFwd.set(0, 0, -1).applyQuaternion(this.physics.quaternion);
@@ -1467,7 +1871,7 @@ export class RaceEngine {
         .addScaledVector(up, 0.22);
       this.camLook.lerp(this.tmpDesiredLook, 1 - Math.exp(-22 * dt));
 
-      this.camera.up.copy(up).lerp(new THREE.Vector3(0, 1, 0), 0.65).normalize();
+      this.camera.up.copy(up).lerp(WORLD_UP, 0.65).normalize();
       this.camera.position.copy(this.camPos);
       this.camera.lookAt(this.camLook);
       if (kerbRollRad !== 0) this.camera.rotateZ(kerbRollRad);
@@ -1543,15 +1947,184 @@ export class RaceEngine {
     }
   }
 
-  private updateRemoteKarts(dt: number): void {
-    const smoothPos = 1 - Math.exp(-14.0 * dt);
-    const smoothRot = 1 - Math.exp(-14.0 * dt);
+  /**
+   * 100ms Snapshot Interpolation Buffer for remote karts:
+   * - Renders each remote kart at `renderTime = now - 100ms`
+   * - Velocity-weighted Cubic Hermite interpolation for (x, y, z)
+   * - Shortest-arc angle interpolation (atan2(sin, cos)) for yaw (zero 360-deg corner flips)
+   * - Damped velocity extrapolation for late packets up to 300ms
+   * - Clean snap on >8m divergence (respawn or major lag spike)
+   * - Full remote animation: 4 rotating wheels, front steering angle, chassis pitch/roll, contact shadow
+   */
+  private updateRemoteKarts(dt: number, nowMs: number): void {
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.05);
+    const renderTime = nowMs - INTERP_DELAY_MS;
+    const microBlend = 1 - Math.exp(-26.0 * safeDt);
+    const suspSmooth = 1 - Math.exp(-10.0 * safeDt);
 
     for (const rem of this.remotes.values()) {
-      rem.rig.root.position.lerp(rem.targetPos, smoothPos);
-      rem.rig.root.quaternion.slerp(rem.targetQuat, smoothRot);
-      // Smoothly animates remote wheels, steering wheel, AND rival driver_head yaw + roll lean!
-      rem.rig.updateKinematics(rem.speed, rem.steer, dt);
+      if (!rem.rig.root.visible) continue;
+
+      const count = rem.snapshotCount;
+      if (count === 0) {
+        rem.rig.applyRawTuningVisuals(rem.chassisYOffset, rem.rearWingPitchRad, 0, 0);
+        rem.rig.updateKinematics(0, 0, safeDt);
+        continue;
+      }
+
+      const snaps = rem.snapshots;
+      let targetX: number;
+      let targetY: number;
+      let targetZ: number;
+      let targetYaw: number;
+      let targetSpeed: number;
+      let targetSteer: number;
+      let targetVx: number;
+      let targetVz: number;
+      let forceSnap = false;
+
+      const oldest = snaps[0];
+      const latest = snaps[count - 1];
+
+      if (count >= 2 && renderTime >= oldest.receivedAt && renderTime <= latest.receivedAt) {
+        // Find the two bracketing snapshots [s0, s1] around renderTime
+        let idx = 0;
+        for (let i = 0; i < count - 1; i++) {
+          if (snaps[i].receivedAt <= renderTime && renderTime <= snaps[i + 1].receivedAt) {
+            idx = i;
+            break;
+          }
+        }
+        const s0 = snaps[idx];
+        const s1 = snaps[idx + 1];
+        const segDx = s1.x - s0.x;
+        const segDz = s1.z - s0.z;
+        const segDistSq = segDx * segDx + segDz * segDz;
+
+        if (segDistSq > SNAP_DIVERGENCE_SQ) {
+          targetX = s1.x;
+          targetY = s1.y;
+          targetZ = s1.z;
+          targetYaw = s1.yaw;
+          targetSpeed = s1.speed;
+          targetSteer = s1.steer;
+          targetVx = s1.vx;
+          targetVz = s1.vz;
+          forceSnap = true;
+        } else {
+          const spanMs = Math.max(1, s1.receivedAt - s0.receivedAt);
+          const u = THREE.MathUtils.clamp((renderTime - s0.receivedAt) / spanMs, 0, 1);
+          const spanSec = Math.min(0.4, spanMs / 1000);
+
+          // Cubic Hermite basis functions
+          const u2 = u * u;
+          const u3 = u2 * u;
+          const h00 = 2 * u3 - 3 * u2 + 1;
+          const h10 = u3 - 2 * u2 + u;
+          const h01 = -2 * u3 + 3 * u2;
+          const h11 = u3 - u2;
+
+          // Velocity-weighted tangents clamped to prevent overshoot during hard braking
+          const segDist = Math.sqrt(segDistSq);
+          const maxTan = Math.max(2.5, segDist * 1.8);
+          const m0x = THREE.MathUtils.clamp(s0.vx * spanSec, -maxTan, maxTan);
+          const m1x = THREE.MathUtils.clamp(s1.vx * spanSec, -maxTan, maxTan);
+          const m0z = THREE.MathUtils.clamp(s0.vz * spanSec, -maxTan, maxTan);
+          const m1z = THREE.MathUtils.clamp(s1.vz * spanSec, -maxTan, maxTan);
+
+          targetX = h00 * s0.x + h10 * m0x + h01 * s1.x + h11 * m1x;
+          targetZ = h00 * s0.z + h10 * m0z + h01 * s1.z + h11 * m1z;
+          targetY = Math.max(0, s0.y + (s1.y - s0.y) * u);
+          targetYaw = s0.yaw + shortestAngleDelta(s0.yaw, s1.yaw) * u;
+          targetSpeed = s0.speed + (s1.speed - s0.speed) * u;
+          targetSteer = s0.steer + (s1.steer - s0.steer) * u;
+          targetVx = s0.vx + (s1.vx - s0.vx) * u;
+          targetVz = s0.vz + (s1.vz - s0.vz) * u;
+        }
+      } else if (renderTime > latest.receivedAt) {
+        // Late packet jitter: gently extrapolate using (vx, vz) with exponential velocity damping up to 300ms
+        const extraMs = Math.min(MAX_EXTRAPOLATION_MS, renderTime - latest.receivedAt);
+        const extraSec = extraMs / 1000;
+        const velDecay = Math.exp(-EXTRAP_DAMPING_K * extraSec);
+        const dampedDisp = (1 - velDecay) / EXTRAP_DAMPING_K;
+
+        targetX = latest.x + latest.vx * dampedDisp;
+        targetZ = latest.z + latest.vz * dampedDisp;
+        targetY = Math.max(0, latest.y);
+        targetYaw = latest.yaw;
+        targetSpeed = latest.speed * velDecay;
+        targetSteer = latest.steer * velDecay;
+        targetVx = latest.vx * velDecay;
+        targetVz = latest.vz * velDecay;
+      } else {
+        // Buffer warm-up (first ~100ms after first packet): hold cleanly at earliest buffered snapshot
+        targetX = oldest.x;
+        targetY = Math.max(0, oldest.y);
+        targetZ = oldest.z;
+        targetYaw = oldest.yaw;
+        targetSpeed = oldest.speed;
+        targetSteer = oldest.steer;
+        targetVx = oldest.vx;
+        targetVz = oldest.vz;
+      }
+
+      // Snap cleanly if current rendered position diverges > 8m from target (respawn or major lag spike)
+      const curPos = rem.rig.root.position;
+      const curDx = targetX - curPos.x;
+      const curDz = targetZ - curPos.z;
+      if (forceSnap || curDx * curDx + curDz * curDz > SNAP_DIVERGENCE_SQ) {
+        curPos.set(targetX, targetY, targetZ);
+        rem.renderYaw = targetYaw;
+        rem.prevRenderYaw = targetYaw;
+      } else {
+        curPos.x += curDx * microBlend;
+        curPos.y = targetY; // Keep grounded contact shadow flush on asphalt
+        curPos.z += curDz * microBlend;
+        rem.renderYaw += shortestAngleDelta(rem.renderYaw, targetYaw) * microBlend;
+      }
+
+      this.tmpRemoteQuat.setFromAxisAngle(WORLD_UP, rem.renderYaw);
+      rem.rig.root.quaternion.copy(this.tmpRemoteQuat);
+
+      // Derive authentic remote chassis pitch (accel/braking) & roll (cornering G) from interpolated telemetry
+      const ax = THREE.MathUtils.clamp((targetSpeed - rem.prevRenderSpeed) / safeDt, -20, 12);
+      const yawRate = THREE.MathUtils.clamp(
+        shortestAngleDelta(rem.prevRenderYaw, rem.renderYaw) / safeDt,
+        -4.5,
+        4.5
+      );
+      const ay = THREE.MathUtils.clamp(targetSpeed * yawRate, -20, 20);
+      const targetPitch = THREE.MathUtils.clamp(ax * 0.0032, -0.06, 0.044);
+      const targetRoll = THREE.MathUtils.clamp(-ay * 0.0038, -0.072, 0.072);
+      rem.chassisPitchRad += (targetPitch - rem.chassisPitchRad) * suspSmooth;
+      rem.chassisRollRad += (targetRoll - rem.chassisRollRad) * suspSmooth;
+
+      rem.rig.applyRawTuningVisuals(
+        rem.chassisYOffset,
+        rem.rearWingPitchRad,
+        rem.chassisPitchRad,
+        rem.chassisRollRad
+      );
+
+      // Animate 4 rotating wheels, front steering angle, steering wheel & driver helmet apex look!
+      rem.rig.updateKinematics(targetSpeed, targetSteer, safeDt);
+
+      // Subtle remote tire smoke when opponent drifts hard
+      if (rem.slip > 0.35 && Math.abs(targetSpeed) > 8) {
+        rem.dustAccum += safeDt;
+        if (rem.dustAccum > 0.075) {
+          rem.dustAccum = 0;
+          this.tmpVec.set(0, 0.08, 0.68).applyQuaternion(this.tmpRemoteQuat).add(curPos);
+          this.particles.emit(this.tmpVec, false);
+        }
+      }
+
+      rem.renderSpeed = targetSpeed;
+      rem.renderSteer = targetSteer;
+      rem.renderVx = targetVx;
+      rem.renderVz = targetVz;
+      rem.prevRenderSpeed = targetSpeed;
+      rem.prevRenderYaw = rem.renderYaw;
     }
   }
 
@@ -1563,6 +2136,7 @@ export class RaceEngine {
     window.removeEventListener('resize', this.onViewportResize);
     window.removeEventListener('orientationchange', this.onViewportResize);
     window.visualViewport?.removeEventListener('resize', this.onViewportResize);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
     this.input.dispose();

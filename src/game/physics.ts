@@ -1,7 +1,12 @@
 import * as THREE from 'three';
 import type { DerivedPhysicsStats } from '../types';
 import type { DrivingInput } from './input';
-import type { ProceduralTrackData, TrackMarker, TrackSurfaceType } from '../track/proceduralTrack';
+import type {
+  ProceduralTrackData,
+  TrackMarker,
+  TrackQueryResult,
+  TrackSurfaceType,
+} from '../track/proceduralTrack';
 
 export interface KartPhysicsOutput {
   position: THREE.Vector3;
@@ -39,6 +44,16 @@ export interface KartPhysicsOutput {
 const UP = new THREE.Vector3(0, 1, 0);
 const IDLE_RPM = 2500;
 const REDLINE_RPM = 12500;
+const WHEEL_OFFSETS: readonly (readonly [number, number])[] = [
+  [-0.58, 0.68],
+  [0.58, 0.68],
+  [-0.61, -0.66],
+  [0.61, -0.66],
+];
+const GEAR_UP_BOUNDS = [0.24, 0.45, 0.66, 0.85] as const;
+const GEAR_DOWN_BOUNDS = [0.19, 0.39, 0.59, 0.78] as const;
+const GEAR_LOW = [0.0, 0.14, 0.35, 0.55, 0.74] as const;
+const GEAR_HIGH = [0.26, 0.47, 0.68, 0.87, 1.04] as const;
 
 /**
  * Planted, authentic open-wheel kart physics on the procedural Grand Prix circuit:
@@ -75,10 +90,70 @@ export class KartPhysics {
   // Clean speed-mapped 5-speed gear indicator
   private displayGear = 1;
 
-  // Scratch vectors
+  // Scratch vectors & reusable output structs (zero per-frame allocations!)
   private readonly tmpFwd = new THREE.Vector3();
   private readonly tmpRight = new THREE.Vector3();
   private readonly tmpQuatYaw = new THREE.Quaternion();
+  private readonly centerQuery: TrackQueryResult = {
+    sampleIndex: 0,
+    s: 0,
+    t: 0,
+    centerX: 0,
+    centerY: 0,
+    centerZ: 0,
+    tx: 0,
+    tz: -1,
+    rx: 1,
+    rz: 0,
+    lateralOffset: 0,
+    leftWallDist: 15,
+    rightWallDist: 15,
+    surface: 'asphalt',
+  };
+  private readonly postQuery: TrackQueryResult = {
+    sampleIndex: 0,
+    s: 0,
+    t: 0,
+    centerX: 0,
+    centerY: 0,
+    centerZ: 0,
+    tx: 0,
+    tz: -1,
+    rx: 1,
+    rz: 0,
+    lateralOffset: 0,
+    leftWallDist: 15,
+    rightWallDist: 15,
+    surface: 'asphalt',
+  };
+  private readonly stepOut: KartPhysicsOutput = {
+    position: this.position,
+    quaternion: this.quaternion,
+    forwardSpeedMs: 0,
+    lateralSpeedMs: 0,
+    speedKmh: 0,
+    speedNorm: 0,
+    steerAngleRad: 0,
+    slipIntensity: 0,
+    signedSlipRad: 0,
+    gearLabel: '1',
+    rpmValue: IDLE_RPM,
+    rpmRatio: 0.04,
+    shiftEvent: null,
+    chassisPitchRad: 0,
+    chassisRollRad: 0,
+    kerbRumbleIntensity: 0,
+    isDrifting: false,
+    driftBoostActive: false,
+    onKerbZone: false,
+    isOnKerb: false,
+    isOffTrack: false,
+    surface: 'asphalt',
+    trackS: 0,
+    isBottomingOut: false,
+    chassisJoltY: 0,
+    wallImpactStrength: 0,
+  };
 
   public placeAtMarker(marker: TrackMarker): void {
     this.position.set(marker.position.x, 0.0, marker.position.z);
@@ -117,7 +192,7 @@ export class KartPhysics {
     track: ProceduralTrackData,
     controlsLocked: boolean
   ): KartPhysicsOutput {
-    const safeDt = Math.min(dt, 0.05);
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.05);
 
     const sinY = Math.sin(this.yaw);
     const cosY = Math.cos(this.yaw);
@@ -135,9 +210,9 @@ export class KartPhysics {
     const steerInput = controlsLocked ? 0 : input.steer;
     const driftHeld = !controlsLocked && input.drift;
 
-    // 1. Exact O(1) Spline Surface Check at Kart Center + All 4 Wheels (zero raycast jitter!)
+    // 1. Exact O(1) Spline Surface Check at Kart Center + All 4 Wheels (zero raycast jitter, zero GC!)
     const hint = this.lastSplineIdx >= 0 ? this.lastSplineIdx : undefined;
-    const centerQ = track.queryPoint(this.position.x, this.position.z, hint);
+    const centerQ = track.queryPoint(this.position.x, this.position.z, hint, this.centerQuery);
     this.lastSplineIdx = centerQ.sampleIndex;
 
     let wheelOnKerb = centerQ.surface === 'kerb' || centerQ.surface === 'chicane_kerb';
@@ -146,14 +221,9 @@ export class KartPhysics {
     let gravelWheels = 0;
 
     // Check FL, FR, RL, RR wheel footprints directly against the mathematical spline!
-    const wheelOffsets: [number, number][] = [
-      [-0.58, 0.68],
-      [0.58, 0.68],
-      [-0.61, -0.66],
-      [0.61, -0.66],
-    ];
     for (let i = 0; i < 4; i++) {
-      const [sideX, fwdZ] = wheelOffsets[i];
+      const sideX = WHEEL_OFFSETS[i][0];
+      const fwdZ = WHEEL_OFFSETS[i][1];
       const wx = this.position.x + this.tmpRight.x * sideX + this.tmpFwd.x * fwdZ;
       const wz = this.position.z + this.tmpRight.z * sideX + this.tmpFwd.z * fwdZ;
       const surf = track.querySurface(wx, wz, centerQ.sampleIndex);
@@ -331,7 +401,7 @@ export class KartPhysics {
     this.position.y = 0.0;
 
     // 7. Smooth Analytical Barrier Wall Glancing (impossible to clip or get stuck!)
-    const postQ = track.queryPoint(this.position.x, this.position.z, this.lastSplineIdx);
+    const postQ = track.queryPoint(this.position.x, this.position.z, this.lastSplineIdx, this.postQuery);
     this.lastSplineIdx = postQ.sampleIndex;
 
     const kartRadius = 1.08;
@@ -407,19 +477,17 @@ export class KartPhysics {
     if (isReverse || finalSpeedNorm < 0.02) {
       this.displayGear = 1;
     } else {
-      const upBounds = [0.24, 0.45, 0.66, 0.85];
-      const downBounds = [0.19, 0.39, 0.59, 0.78];
-      if (this.displayGear < 5 && finalSpeedNorm > upBounds[this.displayGear - 1]) {
+      if (this.displayGear < 5 && finalSpeedNorm > GEAR_UP_BOUNDS[this.displayGear - 1]) {
         this.displayGear++;
         shiftEvent = 'up';
-      } else if (this.displayGear > 1 && finalSpeedNorm < downBounds[this.displayGear - 2]) {
+      } else if (this.displayGear > 1 && finalSpeedNorm < GEAR_DOWN_BOUNDS[this.displayGear - 2]) {
         this.displayGear--;
         shiftEvent = 'down';
       }
     }
 
-    const gearLow = [0.0, 0.14, 0.35, 0.55, 0.74][this.displayGear - 1];
-    const gearHigh = [0.26, 0.47, 0.68, 0.87, 1.04][this.displayGear - 1];
+    const gearLow = GEAR_LOW[this.displayGear - 1];
+    const gearHigh = GEAR_HIGH[this.displayGear - 1];
     const inGearFrac = THREE.MathUtils.clamp((finalSpeedNorm - gearLow) / (gearHigh - gearLow), 0, 1);
     const floorRpmFrac = this.displayGear === 1 ? 0.04 : 0.42;
     const rpmRatio = controlsLocked
@@ -435,34 +503,76 @@ export class KartPhysics {
         ? THREE.MathUtils.clamp((Math.abs(vLat) - (this.driftActive ? 1.1 : 2.5)) / 5.5, 0, 1)
         : 0;
 
-    return {
-      position: this.position,
-      quaternion: this.quaternion,
-      forwardSpeedMs: this.forwardSpeed,
-      lateralSpeedMs: vLat,
-      speedKmh: Math.round(finalSpeedKmh),
-      speedNorm: THREE.MathUtils.clamp(finalSpeedNorm, 0, 1),
-      steerAngleRad: this.steerAngleRad,
-      slipIntensity,
-      signedSlipRad,
-      gearLabel: isReverse ? 'R' : String(this.displayGear),
-      rpmValue,
-      rpmRatio,
-      shiftEvent,
-      chassisPitchRad: this.chassisPitchRad,
-      chassisRollRad: this.chassisRollRad,
-      kerbRumbleIntensity,
-      isDrifting: this.driftActive || slipIntensity > 0.4,
-      driftBoostActive: boostActive,
-      onKerbZone,
-      isOnKerb,
-      isOffTrack,
-      surface: isOnGravel ? 'gravel' : isOnGrass ? 'grass' : isOnKerb ? (onKerbZone ? 'chicane_kerb' : 'kerb') : 'asphalt',
-      trackS: postQ.s,
-      isBottomingOut,
-      chassisJoltY,
-      wallImpactStrength,
-    };
+    const out = this.stepOut;
+    out.forwardSpeedMs = this.forwardSpeed;
+    out.lateralSpeedMs = vLat;
+    out.speedKmh = Math.round(finalSpeedKmh);
+    out.speedNorm = THREE.MathUtils.clamp(finalSpeedNorm, 0, 1);
+    out.steerAngleRad = this.steerAngleRad;
+    out.slipIntensity = slipIntensity;
+    out.signedSlipRad = signedSlipRad;
+    out.gearLabel = isReverse ? 'R' : String(this.displayGear);
+    out.rpmValue = rpmValue;
+    out.rpmRatio = rpmRatio;
+    out.shiftEvent = shiftEvent;
+    out.chassisPitchRad = this.chassisPitchRad;
+    out.chassisRollRad = this.chassisRollRad;
+    out.kerbRumbleIntensity = kerbRumbleIntensity;
+    out.isDrifting = this.driftActive || slipIntensity > 0.4;
+    out.driftBoostActive = boostActive;
+    out.onKerbZone = onKerbZone;
+    out.isOnKerb = isOnKerb;
+    out.isOffTrack = isOffTrack;
+    out.surface = isOnGravel
+      ? 'gravel'
+      : isOnGrass
+        ? 'grass'
+        : isOnKerb
+          ? onKerbZone
+            ? 'chicane_kerb'
+            : 'kerb'
+          : 'asphalt';
+    out.trackS = postQ.s;
+    out.isBottomingOut = isBottomingOut;
+    out.chassisJoltY = chassisJoltY;
+    out.wallImpactStrength = wallImpactStrength;
+    return out;
+  }
+
+  /**
+   * Gentle, damped multiplayer car-to-car contact resolver.
+   * Clamps positional push and velocity impulse so 80ms latency touches never cause physics explosions.
+   */
+  public applySoftKartBump(
+    nx: number,
+    nz: number,
+    overlap: number,
+    remVx: number,
+    remVz: number
+  ): number {
+    // Soft positional separation capped per frame so two overlapping karts ease apart smoothly
+    const push = Math.min(0.24, overlap * 0.42);
+    this.position.x += nx * push;
+    this.position.z += nz * push;
+    this.position.y = 0.0;
+
+    // Damped relative velocity impulse only if closing toward the rival kart
+    const relVn = (this.velocity.x - remVx) * nx + (this.velocity.z - remVz) * nz;
+    if (relVn >= 0) return 0;
+
+    const restitution = 0.16;
+    const impulse = Math.min(4.2, -relVn * (0.5 + restitution * 0.5));
+    this.velocity.x += nx * impulse;
+    this.velocity.z += nz * impulse;
+
+    // Mild tangential scrub so wheel-to-wheel rubbing feels grounded
+    this.velocity.x *= 0.985;
+    this.velocity.z *= 0.985;
+
+    const sinY = Math.sin(this.yaw);
+    const cosY = Math.cos(this.yaw);
+    this.forwardSpeed = this.velocity.x * -sinY + this.velocity.z * -cosY;
+    return Math.min(0.65, -relVn / 14.0);
   }
 
   private applyWallSlide(nx: number, nz: number, dt: number): number {

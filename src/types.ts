@@ -7,7 +7,32 @@ export type GamePhase =
   | 'racing'
   | 'podium';
 
+export type AuthoritativePhase =
+  | 'lobby'
+  | 'garage'
+  | 'qualifying'
+  | 'grid'
+  | 'racing'
+  | 'results';
+
 export type SessionFormat = 'quick' | 'quali_race';
+
+export type ConnectionSyncState = 'synced' | 'syncing' | 'reconnecting' | 'offline';
+
+export interface AuthoritativeRoomState {
+  phase: AuthoritativePhase;
+  /** Sub-stage while phase === 'grid': 'quali_results' displays Starting Grid, 'countdown' runs 3-2-1-GO */
+  gridStage?: 'quali_results' | 'countdown';
+  phaseVersion: number;
+  phaseStartedAt: number;
+  countdownEndAt: number;
+  sessionFormat: SessionFormat;
+  gridOrder: string[];
+  hostId: string;
+  raceSessionId?: string;
+  /** Sender wall-clock timestamp ms for cross-device clock skew compensation */
+  sentAt?: number;
+}
 
 export type CameraMode = 'chase' | 'close' | 'fpp' | 'tcam';
 
@@ -64,13 +89,22 @@ export interface DerivedPhysicsStats {
 export interface PlayerMeta {
   id: string;
   name: string;
+  driverName?: string;
   color: string;
+  livery?: string;
+  isCreator?: boolean;
   isHost: boolean;
   ready: boolean;
+  isReady?: boolean;
+  /** Phase version for which this player marked Ready (prevents stale Ready across rematches) */
+  readyPhaseVersion?: number;
   away?: boolean;
   spawnIndex: number;
   tuning: TuningConfig;
+  setup?: TuningConfig;
   joinedAt: number;
+  /** Authoritative room state stored inside the active host's Supabase Presence metadata */
+  roomState?: AuthoritativeRoomState;
 }
 
 export interface ChatMessage {
@@ -92,20 +126,27 @@ export interface TelemetryPacket {
   id: string;
   name: string;
   color: string;
-  /** Position [x, y, z] in Three.js world space */
-  p: [number, number, number];
-  /** Quaternion [x, y, z, w] */
-  q: [number, number, number, number];
-  /** Forward speed m/s */
-  v: number;
+  /** World position in Three.js space (rounded) */
+  x: number;
+  y: number;
+  z: number;
+  /** World horizontal velocity m/s (rounded) */
+  vx: number;
+  vz: number;
+  /** Heading yaw radians (0 faces -Z) */
+  yaw: number;
   /** Front wheel steer angle radians */
-  st: number;
-  /** Slip ratio 0..1 for remote tire dust */
-  sl: number;
+  steer: number;
+  /** Forward speed m/s */
+  speed: number;
   /** Current lap (1..3) */
   lap: number;
-  /** Last passed checkpoint index (0..6) */
-  cp: number;
+  /** Last passed sector/checkpoint index (0..6) */
+  sector: number;
+  /** Monotonic sender timestamp ms */
+  t: number;
+  /** Slip ratio 0..1 for remote tire dust */
+  sl: number;
   /** Total race progress score for live ranking */
   prog: number;
   /** Finished flag */

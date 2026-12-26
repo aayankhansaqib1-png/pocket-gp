@@ -2,6 +2,7 @@ import {
   KART_COLOR_PRESETS,
   QUALI_RESULTS_DELAY_SEC,
   type ChatMessage,
+  type ConnectionSyncState,
   type GamePhase,
   type HudSnapshot,
   type MinimapRacer,
@@ -134,7 +135,10 @@ export class AppUI {
   private mirrorEnabled = true;
   private towerCollapsed = false;
   private lastTowerKey = '';
+  private syncState: ConnectionSyncState = 'offline';
   private connectionStatus = 'Ready';
+  private readyCount = 0;
+  private activePlayerCount = 1;
   private joinCodeInput = '';
   private copyFeedback = false;
 
@@ -534,6 +538,32 @@ export class AppUI {
     return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`;
   }
 
+  private syncBadgeLabel(): string {
+    if (this.syncState === 'synced') return 'Synced';
+    if (this.syncState === 'syncing') return 'Syncing...';
+    return 'Reconnecting...';
+  }
+
+  private syncBadgeHtml(): string {
+    if (this.isSolo || !this.inRoom) return '';
+    const state = this.syncState === 'offline' ? 'reconnecting' : this.syncState;
+    return `
+      <div id="mp-sync-badge" class="glass sync-badge sync-${state}" title="Multiplayer Room Sync Status">
+        <span class="sync-dot" aria-hidden="true"></span>
+        <span id="mp-sync-label">${escapeHtml(this.syncBadgeLabel())}</span>
+      </div>
+    `;
+  }
+
+  private patchSyncBadge(): void {
+    const badge = this.stageContainer.querySelector<HTMLElement>('#mp-sync-badge');
+    if (!badge) return;
+    const state = this.syncState === 'offline' ? 'reconnecting' : this.syncState;
+    badge.className = `glass sync-badge sync-${state}`;
+    const lbl = badge.querySelector<HTMLElement>('#mp-sync-label');
+    if (lbl) lbl.textContent = this.syncBadgeLabel();
+  }
+
   private chatButtonHtml(): string {
     if (this.isSolo || !this.inRoom) return '';
     const showBadge = this.unreadChatCount > 0 ? 'inline-flex' : 'none';
@@ -601,7 +631,10 @@ export class AppUI {
     garageSecondsLeft: number;
     qualiStandings: QualiStanding[];
     qualiResultsSecondsLeft: number;
+    syncState: ConnectionSyncState;
     connectionStatus: string;
+    readyCount: number;
+    activePlayerCount: number;
     roomResults: RaceResult[];
     leaderboardSubmitState: LeaderboardSubmitState | null;
   }>): void {
@@ -619,6 +652,8 @@ export class AppUI {
     if (this.phase === 'qualifying') {
       if (prevPhase !== 'qualifying') {
         this.render();
+      } else {
+        this.patchSyncBadge();
       }
       return;
     }
@@ -627,18 +662,22 @@ export class AppUI {
     if (this.phase === 'racing' || this.phase === 'countdown') {
       if (prevPhase !== 'racing' && prevPhase !== 'countdown') {
         this.render();
+      } else {
+        this.patchSyncBadge();
       }
       return;
     }
 
     if (this.phase === 'quali_results' && prevPhase === 'quali_results') {
       this.updateQualiResultsTimer(this.qualiResultsSecondsLeft);
+      this.patchSyncBadge();
       return;
     }
 
     if (this.phase === 'garage' && prevPhase === 'garage') {
-      // Patch countdown & player readiness without interrupting active slider drag!
+      // Patch countdown, readiness & sync badge without interrupting active slider drag!
       this.patchGarageDynamic();
+      this.patchSyncBadge();
       return;
     }
 
@@ -684,15 +723,21 @@ export class AppUI {
   private patchGarageDynamic(): void {
     this.updateGarageTimer(this.garageSecondsLeft);
     const me = this.players.find((p) => p.id === this.localId);
-    const readyCount = this.players.filter((p) => p.ready).length;
+    const activeTotal = Math.max(1, this.activePlayerCount || this.players.filter((p) => !p.away).length || this.players.length);
+    const readyCount = Math.min(activeTotal, this.readyCount);
     const readyPill = this.stageContainer.querySelector('#garage-ready-count') as HTMLElement | null;
     if (readyPill) {
-      readyPill.textContent = `${readyCount}/${this.players.length} Ready`;
+      readyPill.textContent = `${readyCount}/${activeTotal} Ready`;
     }
     const readyBtn = this.stageContainer.querySelector('#btn-toggle-ready') as HTMLButtonElement | null;
     if (readyBtn && me) {
       readyBtn.textContent = me.ready ? '✓ Ready — Waiting...' : 'Mark Ready';
       readyBtn.className = me.ready ? 'btn btn-success' : 'btn btn-secondary';
+    }
+    const skipBtn = this.stageContainer.querySelector('#btn-skip-garage') as HTMLButtonElement | null;
+    if (skipBtn) {
+      const canSkip = this.isSolo || (me?.isHost ?? false);
+      skipBtn.style.display = canSkip ? '' : 'none';
     }
     this.patchGarageStats();
   }
@@ -1452,6 +1497,7 @@ export class AppUI {
     this.stageContainer.innerHTML = `
       <div class="top-bar" style="justify-content:flex-end;">
         <div style="display:flex;align-items:center;gap:6px;">
+          ${this.syncBadgeHtml()}
           <button id="btn-lobby-leaderboard" class="btn btn-ghost glass lb-pill-btn" title="Global Online Leaderboard">
             <span aria-hidden="true">🏆</span>
             <span>Leaderboard</span>
@@ -1679,7 +1725,8 @@ export class AppUI {
   private renderGarage(): void {
     const me = this.players.find((p) => p.id === this.localId);
     const isHost = this.isSolo || (me?.isHost ?? true);
-    const readyCount = this.players.filter((p) => p.ready).length;
+    const activeTotal = Math.max(1, this.activePlayerCount || this.players.filter((p) => !p.away).length || this.players.length);
+    const readyCount = Math.min(activeTotal, this.readyCount);
     const m = Math.floor(this.garageSecondsLeft / 60);
     const s = this.garageSecondsLeft % 60;
 
@@ -1691,8 +1738,9 @@ export class AppUI {
             <span id="garage-timer" class="mono" style="font-size:15px;font-weight:900;">${m}:${String(s).padStart(2, '0')}</span>
           </div>
           <div id="garage-ready-count" class="glass pill garage-pill" style="font-size:12px;color:#475569;">
-            ${readyCount}/${this.players.length} Ready
+            ${readyCount}/${activeTotal} Ready
           </div>
+          ${this.syncBadgeHtml()}
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
           ${this.chatButtonHtml()}
@@ -1788,21 +1836,17 @@ export class AppUI {
                    </button>`
                 : ''
             }
-            ${
-              isHost
-                ? `<button id="btn-skip-garage" class="btn btn-primary" style="flex:1;">
-                    ${
-                      this.sessionFormat === 'quali_race'
-                        ? this.isSolo
-                          ? 'Start Qualifying →'
-                          : 'Skip / Start Quali →'
-                        : this.isSolo
-                          ? 'Start 3-Lap Race →'
-                          : 'Skip / Ready All →'
-                    }
-                   </button>`
-                : ''
-            }
+            <button id="btn-skip-garage" class="btn btn-primary" style="flex:1;${isHost ? '' : 'display:none;'}">
+              ${
+                this.sessionFormat === 'quali_race'
+                  ? this.isSolo
+                    ? 'Start Qualifying →'
+                    : 'Skip / Start Quali →'
+                  : this.isSolo
+                    ? 'Start 3-Lap Race →'
+                    : 'Skip / Ready All →'
+              }
+            </button>
           </div>
         </div>
       </div>
@@ -1908,6 +1952,7 @@ export class AppUI {
         </div>
 
         <div class="hud-top-right">
+          ${this.syncBadgeHtml()}
           ${
             isQuali && isHost
               ? `<button id="btn-quali-skip" class="btn btn-primary hud-quali-skip-btn" title="End Qualifying & Go to Grid">Grid →</button>`
@@ -2176,6 +2221,7 @@ export class AppUI {
               <h1 class="quali-modal-title">STARTING GRID</h1>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
+              ${this.syncBadgeHtml()}
               <span id="quali-countdown-sec" class="badge badge-blue mono" style="font-size:12px;padding:6px 11px;">
                 Grid in ${this.qualiResultsSecondsLeft}s
               </span>
@@ -2271,6 +2317,7 @@ export class AppUI {
               </h1>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
+              ${this.syncBadgeHtml()}
               <button id="btn-podium-global-lb" class="btn btn-secondary podium-lb-btn">
                 <span aria-hidden="true">🏆</span>
                 <span>Global Leaderboard</span>

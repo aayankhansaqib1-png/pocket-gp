@@ -122,6 +122,7 @@ export class KartRig {
   private headRoll = 0;
   private nameplate: THREE.Sprite | null = null;
   private currentName = '';
+  private readonly tmpColor = new THREE.Color();
 
   constructor(template: THREE.Group, colorHex: string, isRemote = false) {
     this.root = new THREE.Group();
@@ -233,9 +234,9 @@ export class KartRig {
   }
 
   public setColor(hex: string): void {
-    const col = new THREE.Color(hex);
+    this.tmpColor.set(hex);
     for (const mat of this.paintMaterials) {
-      mat.color.copy(col);
+      mat.color.copy(this.tmpColor);
     }
   }
 
@@ -308,9 +309,10 @@ export class KartRig {
    * yaw (up to ~24 deg into turn) + subtle ~5.5 deg roll lean into corners.
    */
   public updateKinematics(forwardSpeedMs: number, steerRad: number, dt: number): void {
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.05);
     // Forward is -Z, so rolling forward rotates wheels negatively around local +X
-    this.wheelSpinFront -= (forwardSpeedMs * dt) / FRONT_WHEEL_RADIUS;
-    this.wheelSpinRear -= (forwardSpeedMs * dt) / REAR_WHEEL_RADIUS;
+    this.wheelSpinFront -= (forwardSpeedMs * safeDt) / FRONT_WHEEL_RADIUS;
+    this.wheelSpinRear -= (forwardSpeedMs * safeDt) / REAR_WHEEL_RADIUS;
 
     if (this.steerPivotFL) this.steerPivotFL.rotation.y = steerRad;
     if (this.steerPivotFR) this.steerPivotFR.rotation.y = steerRad;
@@ -324,7 +326,7 @@ export class KartRig {
 
     if (this.steeringWheel) {
       const targetWheelRoll = turnNorm * MAX_STEER_WHEEL_RAD;
-      this.steerWheelRoll += (targetWheelRoll - this.steerWheelRoll) * (1 - Math.exp(-16.0 * dt));
+      this.steerWheelRoll += (targetWheelRoll - this.steerWheelRoll) * (1 - Math.exp(-16.0 * safeDt));
       this.steeringWheel.rotation.set(this.steeringBaseX, 0, this.steerWheelRoll, 'XYZ');
     }
 
@@ -333,7 +335,7 @@ export class KartRig {
       // Positive rotation.z tilts local +Y toward -X (leaning helmet inward on left turns!)
       const targetRoll = turnNorm * MAX_HEAD_ROLL_RAD;
 
-      const smooth = 1 - Math.exp(-10.5 * dt);
+      const smooth = 1 - Math.exp(-10.5 * safeDt);
       this.headYaw += (targetYaw - this.headYaw) * smooth;
       this.headRoll += (targetRoll - this.headRoll) * smooth;
 
@@ -395,12 +397,22 @@ export class KartRig {
 
   public dispose(): void {
     for (const m of this.paintMaterials) m.dispose();
-    this.contactShadowMat?.dispose();
-    this.cockpitDash?.dispose();
+    this.paintMaterials.length = 0;
+    if (this.contactShadowMat) {
+      this.contactShadowMat.dispose();
+      this.contactShadowMat = null;
+    }
+    if (this.cockpitDash) {
+      this.cockpitDash.dispose();
+      this.cockpitDash = null;
+    }
     if (this.nameplate) {
+      this.root.remove(this.nameplate);
       const mat = this.nameplate.material as THREE.SpriteMaterial;
       mat.map?.dispose();
       mat.dispose();
+      this.nameplate = null;
     }
+    this.root.clear();
   }
 }

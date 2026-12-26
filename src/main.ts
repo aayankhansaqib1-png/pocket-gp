@@ -4,6 +4,7 @@ import {
   KART_COLOR_PRESETS,
   QUALI_DURATION_SEC,
   QUALI_RESULTS_DELAY_SEC,
+  type AuthoritativeRoomState,
   type GamePhase,
   type SessionFormat,
   type TuningConfig,
@@ -23,6 +24,8 @@ import {
 } from './net/leaderboard';
 import { AppUI } from './ui/appUI';
 
+const COUNTDOWN_DURATION_MS = 3200;
+
 async function bootstrap(): Promise<void> {
   const canvasRoot = document.getElementById('canvas-root');
   const uiRoot = document.getElementById('ui-root');
@@ -36,16 +39,21 @@ async function bootstrap(): Promise<void> {
 
   let currentPhase: GamePhase = 'lobby';
   let currentFormat: SessionFormat = 'quali_race';
-  let currentName = localStorage.getItem('pocket_gp_driver_name') || `Driver${Math.floor(10 + Math.random() * 89)}`;
+  let currentName =
+    localStorage.getItem('pocket_gp_driver_name') || `Driver${Math.floor(10 + Math.random() * 89)}`;
   let currentColor: string = localStorage.getItem('pocket_gp_kart_color') || KART_COLOR_PRESETS[0].hex;
   let currentTuning: TuningConfig = { ...DEFAULT_TUNING };
 
   let garageEndsAt = 0;
+  let qualiEndsAt = 0;
+  let qualiResultsEndsAt = 0;
   let garageTimerHandle: number | null = null;
   let qualiTimerHandle: number | null = null;
   let qualiResultsTimerHandle: number | null = null;
   let lockedGridOrder: string[] = [];
   let currentRaceSessionId = '';
+  let lastAppliedGarageVersion = -1;
+  let isTransitioningPhase = false;
   let engine: RaceEngine | null = null;
 
   const stopAllPhaseTimers = () => {
@@ -88,22 +96,24 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  const enterGarage = (endsAt: number) => {
-    currentPhase = 'garage';
-    garageEndsAt = endsAt;
-    stopAllPhaseTimers();
-
-    const leftSec = Math.max(0, Math.ceil((garageEndsAt - Date.now()) / 1000));
-    engine?.setPhase('garage', mp.localPlayer.spawnIndex);
+  const syncReadyUiState = () => {
+    const summary = mp.getReadySummary();
     ui.setState({
-      phase: 'garage',
-      sessionFormat: currentFormat,
-      garageSecondsLeft: leftSec,
       players: mp.players,
+      localId: mp.localId,
+      readyCount: summary.ready,
+      activePlayerCount: summary.total,
     });
-    persistSession();
+  };
 
+  const startGarageTimer = (endsAt: number) => {
+    stopAllPhaseTimers();
+    garageEndsAt = endsAt;
     garageTimerHandle = window.setInterval(() => {
+      if (currentPhase !== 'garage') {
+        stopAllPhaseTimers();
+        return;
+      }
       const rem = Math.max(0, Math.ceil((garageEndsAt - Date.now()) / 1000));
       ui.updateGarageTimer(rem);
       if (rem <= 0) {
@@ -115,22 +125,15 @@ async function bootstrap(): Promise<void> {
     }, 250);
   };
 
-  const enterQualifying = (endsAt: number) => {
+  const startQualiTimer = (endsAt: number) => {
     stopAllPhaseTimers();
-    currentPhase = 'qualifying';
-    lockedGridOrder = [];
-    engine?.setTuning(currentTuning);
-    engine?.setPhase('qualifying', mp.localPlayer.spawnIndex, endsAt);
-    engine?.syncLobbyPlayers(mp.players);
-    ui.setState({ phase: 'qualifying', sessionFormat: currentFormat });
-    persistSession();
-
+    qualiEndsAt = endsAt;
     qualiTimerHandle = window.setInterval(() => {
       if (currentPhase !== 'qualifying') {
         stopAllPhaseTimers();
         return;
       }
-      const timeExpired = Date.now() >= endsAt;
+      const timeExpired = Date.now() >= qualiEndsAt;
       const allDone = engine?.haveAllDriversFinishedQuali() ?? false;
       if ((timeExpired || allDone) && (mp.isHost || mp.isSolo)) {
         void finishQualifyingNow();
@@ -138,8 +141,65 @@ async function bootstrap(): Promise<void> {
     }, 300);
   };
 
-  const enterQualiResults = (gridOrder: string[], resultsEndsAt: number) => {
+  const startQualiResultsTimer = (endsAt: number) => {
     stopAllPhaseTimers();
+    qualiResultsEndsAt = endsAt;
+    qualiResultsTimerHandle = window.setInterval(() => {
+      if (currentPhase !== 'quali_results') {
+        stopAllPhaseTimers();
+        return;
+      }
+      const rem = Math.max(0, Math.ceil((qualiResultsEndsAt - Date.now()) / 1000));
+      ui.updateQualiResultsTimer(rem);
+      if (rem <= 0) {
+        stopAllPhaseTimers();
+        if (mp.isHost || mp.isSolo) {
+          void startRaceNow(lockedGridOrder);
+        }
+      }
+    }, 250);
+  };
+
+  const enterGarage = (endsAt: number, phaseVersion = mp.authoritativeState.phaseVersion) => {
+    currentPhase = 'garage';
+    const isFreshGarage = phaseVersion !== lastAppliedGarageVersion;
+    lastAppliedGarageVersion = phaseVersion;
+
+    // Reset local ready state cleanly on every new Garage phase so rematch ready checks never misfire
+    if (isFreshGarage && mp.localPlayer.ready) {
+      void mp.updateLocalMeta({ ready: false });
+    }
+
+    const leftSec = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+    engine?.setTuning(currentTuning);
+    engine?.setPhase('garage', mp.localPlayer.spawnIndex);
+    const summary = mp.getReadySummary();
+    ui.setState({
+      phase: 'garage',
+      sessionFormat: currentFormat,
+      garageSecondsLeft: leftSec,
+      players: mp.players,
+      readyCount: summary.ready,
+      activePlayerCount: summary.total,
+      leaderboardSubmitState: null,
+    });
+    persistSession();
+    startGarageTimer(endsAt);
+  };
+
+  const enterQualifying = (endsAt: number) => {
+    currentPhase = 'qualifying';
+    lockedGridOrder = [];
+    mp.clearGridOrder();
+    engine?.setTuning(currentTuning);
+    engine?.setPhase('qualifying', mp.localPlayer.spawnIndex, endsAt);
+    engine?.syncLobbyPlayers(mp.players);
+    ui.setState({ phase: 'qualifying', sessionFormat: currentFormat });
+    persistSession();
+    startQualiTimer(endsAt);
+  };
+
+  const enterQualiResults = (gridOrder: string[], resultsEndsAt: number) => {
     currentPhase = 'quali_results';
     lockedGridOrder = gridOrder;
     if (gridOrder.length > 0) {
@@ -154,7 +214,6 @@ async function bootstrap(): Promise<void> {
             .map((id) => byId.get(id))
             .filter((s): s is NonNullable<typeof s> => Boolean(s))
         : rawStandings;
-    // Include any local/remote players not in gridOrder defensively
     for (const s of rawStandings) {
       if (!orderedStandings.some((o) => o.playerId === s.playerId)) {
         orderedStandings.push(s);
@@ -175,121 +234,283 @@ async function bootstrap(): Promise<void> {
       players: mp.players,
     });
     persistSession();
-
-    qualiResultsTimerHandle = window.setInterval(() => {
-      if (currentPhase !== 'quali_results') {
-        stopAllPhaseTimers();
-        return;
-      }
-      const rem = Math.max(0, Math.ceil((resultsEndsAt - Date.now()) / 1000));
-      ui.updateQualiResultsTimer(rem);
-      if (rem <= 0) {
-        stopAllPhaseTimers();
-        if (mp.isHost || mp.isSolo) {
-          void startRaceNow(lockedGridOrder);
-        }
-      }
-    }, 250);
+    startQualiResultsTimer(resultsEndsAt);
   };
 
-  const enterCountdown = (gridOrder?: string[]) => {
+  const enterCountdown = (gridOrder?: string[], countdownSec = 3.2, raceSessionId?: string) => {
     stopAllPhaseTimers();
     if (gridOrder && gridOrder.length > 0) {
+      lockedGridOrder = gridOrder;
       mp.applyGridOrder(gridOrder);
     }
     currentPhase = 'countdown';
-    currentRaceSessionId = `${mp.roomCode}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    currentRaceSessionId =
+      raceSessionId || `${mp.roomCode}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     resetOnlineRaceSubmissionGuard();
     engine?.setTuning(currentTuning);
-    engine?.setPhase('countdown', mp.localPlayer.spawnIndex);
+    engine?.setPhase('countdown', mp.localPlayer.spawnIndex, countdownSec);
     engine?.syncLobbyPlayers(mp.players);
     ui.setState({ phase: 'countdown', players: mp.players, leaderboardSubmitState: null });
     persistSession();
   };
 
-  const finishQualifyingNow = async () => {
-    if (currentPhase !== 'qualifying') return;
+  /**
+   * Force Catch-Up directly into live Racing when a client was stuck in Garage/Lobby/Qualifying
+   * while the host had already moved into active racing.
+   */
+  const enterRacingCatchUp = (
+    gridOrder: string[] | undefined,
+    phaseStartedAt: number,
+    raceSessionId?: string
+  ) => {
     stopAllPhaseTimers();
-    const standings = engine?.getQualiStandings() ?? [];
-    const gridOrder = standings.map((s) => s.playerId);
-    const resultsEndsAt = Date.now() + QUALI_RESULTS_DELAY_SEC * 1000;
-    await mp.broadcastPhaseChange({
-      phase: 'quali_results',
-      sessionFormat: currentFormat,
-      gridOrder,
-      qualiResultsEndsAt: resultsEndsAt,
+    if (gridOrder && gridOrder.length > 0) {
+      lockedGridOrder = gridOrder;
+      mp.applyGridOrder(gridOrder);
+    }
+    currentPhase = 'racing';
+    currentRaceSessionId =
+      raceSessionId || `${mp.roomCode}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    resetOnlineRaceSubmissionGuard();
+    engine?.setTuning(currentTuning);
+    engine?.setPhase('racing', mp.localPlayer.spawnIndex, phaseStartedAt);
+    engine?.syncLobbyPlayers(mp.players);
+    ui.setState({ phase: 'racing', players: mp.players, leaderboardSubmitState: null });
+    persistSession();
+  };
+
+  const enterResultsCatchUp = () => {
+    stopAllPhaseTimers();
+    currentPhase = 'podium';
+    engine?.setPhase('podium');
+    ui.setState({
+      phase: 'podium',
+      roomResults: engine?.getLiveResults() ?? [],
+      players: mp.players,
     });
-    enterQualiResults(gridOrder, resultsEndsAt);
+    persistSession();
+  };
+
+  const enterLobbyScreen = () => {
+    stopAllPhaseTimers();
+    currentPhase = 'lobby';
+    engine?.setPhase('lobby');
+    ui.setState({
+      phase: 'lobby',
+      inRoom: !mp.isSolo,
+      isSolo: mp.isSolo,
+      roomCode: mp.roomCode,
+      sessionFormat: currentFormat,
+      players: mp.players,
+    });
+    persistSession();
+  };
+
+  const finishQualifyingNow = async () => {
+    if (currentPhase !== 'qualifying' || isTransitioningPhase) return;
+    isTransitioningPhase = true;
+    try {
+      stopAllPhaseTimers();
+      const standings = engine?.getQualiStandings() ?? [];
+      const gridOrder = standings.map((s) => s.playerId);
+      const resultsEndsAt = Date.now() + QUALI_RESULTS_DELAY_SEC * 1000;
+      await mp.publishAuthoritativePhase({
+        phase: 'grid',
+        gridStage: 'quali_results',
+        countdownEndAt: resultsEndsAt,
+        sessionFormat: currentFormat,
+        gridOrder,
+      });
+      enterQualiResults(gridOrder, resultsEndsAt);
+    } finally {
+      isTransitioningPhase = false;
+    }
   };
 
   const startRaceNow = async (gridOrder?: string[]) => {
-    await mp.broadcastPhaseChange({
-      phase: 'countdown',
-      raceStartAt: Date.now(),
-      sessionFormat: currentFormat,
-      gridOrder,
-    });
-    enterCountdown(gridOrder);
+    if (isTransitioningPhase) return;
+    isTransitioningPhase = true;
+    try {
+      const raceSessionId = `${mp.roomCode}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const countdownEndAt = Date.now() + COUNTDOWN_DURATION_MS;
+      const finalGrid =
+        gridOrder && gridOrder.length > 0 ? gridOrder : mp.players.map((p) => p.id);
+      await mp.publishAuthoritativePhase({
+        phase: 'grid',
+        gridStage: 'countdown',
+        countdownEndAt,
+        sessionFormat: currentFormat,
+        gridOrder: finalGrid,
+        raceSessionId,
+      });
+      enterCountdown(finalGrid, COUNTDOWN_DURATION_MS / 1000, raceSessionId);
+    } finally {
+      isTransitioningPhase = false;
+    }
   };
 
   const startPostGarageSession = async () => {
+    if (currentPhase !== 'garage' || isTransitioningPhase) return;
     if (currentFormat === 'quali_race') {
-      const qualiEndsAt = Date.now() + QUALI_DURATION_SEC * 1000;
-      await mp.broadcastPhaseChange({
-        phase: 'qualifying',
-        sessionFormat: currentFormat,
-        qualiEndsAt,
-      });
-      enterQualifying(qualiEndsAt);
+      isTransitioningPhase = true;
+      try {
+        const endsAt = Date.now() + QUALI_DURATION_SEC * 1000;
+        await mp.publishAuthoritativePhase({
+          phase: 'qualifying',
+          countdownEndAt: endsAt,
+          sessionFormat: currentFormat,
+          gridOrder: [],
+        });
+        enterQualifying(endsAt);
+      } finally {
+        isTransitioningPhase = false;
+      }
     } else {
-      await startRaceNow();
+      await startRaceNow(mp.players.map((p) => p.id));
+    }
+  };
+
+  /**
+   * Zero Left-Behind Force Catch-Up:
+   * Whenever local screen diverges from authoritative room_state_sync or Host Presence phase,
+   * immediately transition local client into the active phase using their current tuning setup
+   * and place them cleanly on their assigned grid/track slot.
+   */
+  const reconcileAuthoritativeState = (state: AuthoritativeRoomState, isNewVersion: boolean) => {
+    if (mp.isSolo) return;
+
+    if (state.sessionFormat && state.sessionFormat !== currentFormat) {
+      currentFormat = state.sessionFormat;
+    }
+
+    if (state.phase === 'lobby') {
+      if (currentPhase !== 'lobby') {
+        enterLobbyScreen();
+      } else {
+        ui.setState({ sessionFormat: currentFormat, players: mp.players });
+      }
+      return;
+    }
+
+    if (state.phase === 'garage') {
+      const targetEnd =
+        state.countdownEndAt > 0 ? state.countdownEndAt : Date.now() + GARAGE_DURATION_SEC * 1000;
+      if (currentPhase !== 'garage' || isNewVersion) {
+        enterGarage(targetEnd, state.phaseVersion);
+      } else {
+        // Keep shared countdownEndAt tightly synced across devices
+        garageEndsAt = targetEnd;
+      }
+      return;
+    }
+
+    if (state.phase === 'qualifying') {
+      const targetEnd =
+        state.countdownEndAt > 0 ? state.countdownEndAt : Date.now() + QUALI_DURATION_SEC * 1000;
+      if (currentPhase !== 'qualifying' || isNewVersion) {
+        enterQualifying(targetEnd);
+      } else {
+        qualiEndsAt = targetEnd;
+      }
+      return;
+    }
+
+    if (state.phase === 'grid') {
+      if (state.gridStage === 'quali_results') {
+        const targetEnd =
+          state.countdownEndAt > 0
+            ? state.countdownEndAt
+            : Date.now() + QUALI_RESULTS_DELAY_SEC * 1000;
+        if (currentPhase !== 'quali_results' || isNewVersion) {
+          enterQualiResults(state.gridOrder, targetEnd);
+        } else {
+          qualiResultsEndsAt = targetEnd;
+        }
+      } else {
+        // Grid countdown stage -> sync remaining seconds or jump straight into live racing if already GO!
+        const remSec =
+          state.countdownEndAt > 0
+            ? (state.countdownEndAt - Date.now()) / 1000
+            : COUNTDOWN_DURATION_MS / 1000;
+        if (remSec <= 0.35) {
+          if (currentPhase !== 'racing' && currentPhase !== 'podium') {
+            enterRacingCatchUp(
+              state.gridOrder,
+              state.countdownEndAt || state.phaseStartedAt,
+              state.raceSessionId
+            );
+          }
+        } else if (currentPhase !== 'countdown' || isNewVersion) {
+          enterCountdown(state.gridOrder, remSec, state.raceSessionId);
+        }
+      }
+      return;
+    }
+
+    if (state.phase === 'racing') {
+      // Never pull a player who already crossed the finish line back into racing on heartbeat
+      if (currentPhase === 'podium' && !isNewVersion) return;
+      if (currentPhase !== 'racing' || isNewVersion) {
+        enterRacingCatchUp(state.gridOrder, state.phaseStartedAt, state.raceSessionId);
+      }
+      return;
+    }
+
+    if (state.phase === 'results') {
+      if (currentPhase !== 'podium') {
+        enterResultsCatchUp();
+      }
+    }
+  };
+
+  const checkGarageAllReadyStart = () => {
+    if (currentPhase !== 'garage' || mp.isSolo || !mp.isHost) return;
+    const summary = mp.getReadySummary();
+    if (summary.total > 0 && summary.allReady) {
+      void startPostGarageSession();
     }
   };
 
   const mp = new MultiplayerManager({
     onPlayersChange: (players) => {
       engine?.syncLobbyPlayers(players);
-      ui.setState({ players, localId: mp.localId });
-
-      // In multiplayer garage, if everyone marks Ready, Host auto-starts Qualifying or Race!
-      if (
-        currentPhase === 'garage' &&
-        !mp.isSolo &&
-        mp.isHost &&
-        players.length > 1 &&
-        players.every((p) => p.ready)
-      ) {
-        void startPostGarageSession();
+      syncReadyUiState();
+      checkGarageAllReadyStart();
+    },
+    onPlayerRemoved: (playerId) => {
+      engine?.removeRemotePlayer(playerId);
+      if (currentPhase === 'podium' && engine) {
+        ui.setState({ roomResults: engine.getLiveResults() });
       }
     },
-    onPhaseChange: (payload) => {
-      if (payload.sessionFormat) {
-        currentFormat = payload.sessionFormat;
+    onRoomStateSync: (state, isNewVersion) => {
+      reconcileAuthoritativeState(state, isNewVersion);
+    },
+    onHostFailover: (state) => {
+      // New deterministic host seamlessly takes over active phase timers & ready checks!
+      if (currentPhase === 'garage') {
+        const end = state.countdownEndAt > 0 ? state.countdownEndAt : Date.now() + 15_000;
+        startGarageTimer(end);
+        checkGarageAllReadyStart();
+      } else if (currentPhase === 'qualifying') {
+        const end = state.countdownEndAt > 0 ? state.countdownEndAt : Date.now() + 20_000;
+        startQualiTimer(end);
+      } else if (currentPhase === 'quali_results') {
+        const end = state.countdownEndAt > 0 ? state.countdownEndAt : Date.now() + 4_000;
+        startQualiResultsTimer(end);
       }
-      if (payload.phase === 'garage') {
-        enterGarage(payload.garageEndsAt ?? Date.now() + GARAGE_DURATION_SEC * 1000);
-      } else if (payload.phase === 'qualifying') {
-        enterQualifying(payload.qualiEndsAt ?? Date.now() + QUALI_DURATION_SEC * 1000);
-      } else if (payload.phase === 'quali_results') {
-        enterQualiResults(
-          payload.gridOrder ?? [],
-          payload.qualiResultsEndsAt ?? Date.now() + QUALI_RESULTS_DELAY_SEC * 1000
-        );
-      } else if (payload.phase === 'countdown') {
-        enterCountdown(payload.gridOrder);
-      } else if (payload.phase === 'lobby') {
-        stopAllPhaseTimers();
-        currentPhase = 'lobby';
-        engine?.setPhase('lobby');
-        ui.setState({ phase: 'lobby', sessionFormat: currentFormat });
-      }
+      syncReadyUiState();
     },
     onTelemetry: (pkt) => {
       engine?.ingestRemoteTelemetry(pkt);
     },
     onQualiLap: (payload) => {
       engine?.recordRemoteQualiLap(payload);
-      if (currentPhase === 'qualifying' && (mp.isHost || mp.isSolo) && engine?.haveAllDriversFinishedQuali()) {
+      if (
+        currentPhase === 'qualifying' &&
+        (mp.isHost || mp.isSolo) &&
+        engine?.haveAllDriversFinishedQuali()
+      ) {
         void finishQualifyingNow();
       }
     },
@@ -297,6 +518,19 @@ async function bootstrap(): Promise<void> {
       engine?.recordRemoteFinish(payload);
       if (currentPhase === 'podium' && engine) {
         ui.setState({ roomResults: engine.getLiveResults() });
+      }
+      if (
+        !mp.isSolo &&
+        mp.isHost &&
+        engine &&
+        engine.haveAllActiveRacersFinished(mp.getActivePlayers().map((p) => p.id))
+      ) {
+        void mp.publishAuthoritativePhase({
+          phase: 'results',
+          sessionFormat: currentFormat,
+          gridOrder: lockedGridOrder,
+          raceSessionId: currentRaceSessionId,
+        });
       }
     },
     onChatMessage: (msg) => {
@@ -306,8 +540,11 @@ async function bootstrap(): Promise<void> {
       ui.showRoomToast(evt);
       engine?.sound.playNotificationChime(evt.type);
     },
-    onStatusChange: (_status, detail) => {
-      ui.setState({ connectionStatus: detail ?? '' });
+    onStatusChange: (syncState, detail) => {
+      ui.setState({
+        syncState,
+        connectionStatus: detail ?? '',
+      });
     },
   });
 
@@ -329,11 +566,13 @@ async function bootstrap(): Promise<void> {
       onSessionFormatChange: (fmt) => {
         currentFormat = fmt;
         ui.setState({ sessionFormat: fmt });
+        void mp.updateAuthoritativeFormat(fmt);
       },
       onCreateRoom: async () => {
         engine?.sound.unlock();
         ui.clearChat();
-        // Default to Qualifying + Race in multiplayer rooms
+        engine?.clearAllRemotes();
+        engine?.resetSessionState(true);
         currentFormat = 'quali_race';
         const code = generateRoomCode();
         const ok = await mp.joinOrCreateRoom(code, currentName, currentColor, true);
@@ -354,6 +593,8 @@ async function bootstrap(): Promise<void> {
       onJoinRoom: async (code) => {
         engine?.sound.unlock();
         ui.clearChat();
+        engine?.clearAllRemotes();
+        engine?.resetSessionState(true);
         const ok = await mp.joinOrCreateRoom(code, currentName, currentColor, false);
         if (ok) {
           const url = new URL(window.location.href);
@@ -366,6 +607,9 @@ async function bootstrap(): Promise<void> {
       onStartSolo: () => {
         engine?.sound.unlock();
         ui.clearChat();
+        engine?.clearAllRemotes();
+        engine?.resetSessionState(true);
+        resetOnlineRaceSubmissionGuard();
         mp.startSolo(currentName, currentColor);
         engine?.setLocalIdentity(mp.localId, currentName, currentColor);
         ui.setState({ inRoom: false, isSolo: true, roomCode: 'SOLO', players: mp.players });
@@ -374,22 +618,29 @@ async function bootstrap(): Promise<void> {
       onLeaveRoom: async () => {
         stopAllPhaseTimers();
         ui.clearChat();
+        engine?.clearAllRemotes();
+        engine?.resetSessionState(true);
+        resetOnlineRaceSubmissionGuard();
         await mp.leaveRoom(true);
         mp.startSolo(currentName, currentColor);
         const url = new URL(window.location.href);
         url.searchParams.delete('room');
         window.history.replaceState({}, '', url.toString());
-        currentPhase = 'lobby';
-        engine?.setPhase('lobby');
-        ui.setState({ phase: 'lobby', inRoom: false, isSolo: true, roomCode: 'SOLO', players: mp.players });
-        persistSession();
+        enterLobbyScreen();
       },
       onHostStartGarage: async () => {
         engine?.sound.unlock();
+        mp.clearGridOrder();
+        resetOnlineRaceSubmissionGuard();
         const endsAt = Date.now() + GARAGE_DURATION_SEC * 1000;
         await mp.updateLocalMeta({ ready: false });
-        await mp.broadcastPhaseChange({ phase: 'garage', garageEndsAt: endsAt, sessionFormat: currentFormat });
-        enterGarage(endsAt);
+        const st = await mp.publishAuthoritativePhase({
+          phase: 'garage',
+          countdownEndAt: endsAt,
+          sessionFormat: currentFormat,
+          gridOrder: [],
+        });
+        enterGarage(endsAt, st.phaseVersion);
       },
       onTuningChange: (tuning) => {
         currentTuning = { ...tuning };
@@ -436,22 +687,46 @@ async function bootstrap(): Promise<void> {
       onLoadWinners: () => fetchOnlineWinners(30),
       onLoadFastestLaps: () => fetchFastestOnlineLaps(25),
       onRematchGarage: async () => {
+        engine?.sound.unlock();
+        mp.clearGridOrder();
+        resetOnlineRaceSubmissionGuard();
         const endsAt = Date.now() + GARAGE_DURATION_SEC * 1000;
         await mp.updateLocalMeta({ ready: false });
-        await mp.broadcastPhaseChange({ phase: 'garage', garageEndsAt: endsAt, sessionFormat: currentFormat });
-        enterGarage(endsAt);
-      },
-      onReturnLobby: () => {
-        stopAllPhaseTimers();
-        currentPhase = 'lobby';
-        engine?.setPhase('lobby');
-        ui.setState({
-          phase: 'lobby',
-          inRoom: !mp.isSolo,
-          isSolo: mp.isSolo,
-          roomCode: mp.roomCode,
-          players: mp.players,
+        const st = await mp.publishAuthoritativePhase({
+          phase: 'garage',
+          countdownEndAt: endsAt,
+          sessionFormat: currentFormat,
+          gridOrder: [],
         });
+        enterGarage(endsAt, st.phaseVersion);
+      },
+      onReturnLobby: async () => {
+        stopAllPhaseTimers();
+        if (!mp.isSolo && mp.isHost) {
+          mp.clearGridOrder();
+          await mp.updateLocalMeta({ ready: false });
+          await mp.publishAuthoritativePhase({
+            phase: 'lobby',
+            countdownEndAt: 0,
+            sessionFormat: currentFormat,
+            gridOrder: [],
+          });
+          enterLobbyScreen();
+        } else if (!mp.isSolo && !mp.isHost) {
+          // Non-host choosing Lobby exits the active room cleanly so catch-up doesn't pull them back
+          ui.clearChat();
+          engine?.clearAllRemotes();
+          engine?.resetSessionState(true);
+          resetOnlineRaceSubmissionGuard();
+          await mp.leaveRoom(true);
+          mp.startSolo(currentName, currentColor);
+          const url = new URL(window.location.href);
+          url.searchParams.delete('room');
+          window.history.replaceState({}, '', url.toString());
+          enterLobbyScreen();
+        } else {
+          enterLobbyScreen();
+        }
       },
     },
     isSupabaseConfigured,
@@ -465,11 +740,29 @@ async function bootstrap(): Promise<void> {
 
     engine = new RaceEngine(canvasRoot, assets, {
       onHudUpdate: (hud) => ui.updateHud(hud),
-      onSendTelemetry: (pkt) => mp.sendTelemetry(pkt),
+      onSendTelemetry: (pkt, isGarage) => mp.sendTelemetry(pkt, isGarage),
+      isRemoteAllowed: (playerId) => mp.isPlayerActiveOrKnown(playerId),
       getMirrorBezelRect: () => ui.getMirrorBezelRect(),
+      onCountdownGo: () => {
+        currentPhase = 'racing';
+        if (!mp.isSolo && mp.isHost) {
+          void mp.publishAuthoritativePhase({
+            phase: 'racing',
+            phaseStartedAt: Date.now(),
+            countdownEndAt: 0,
+            sessionFormat: currentFormat,
+            gridOrder: lockedGridOrder,
+            raceSessionId: currentRaceSessionId,
+          });
+        }
+      },
       onLocalQualiLap: (payload) => {
         void mp.broadcastQualiLap(payload);
-        if (currentPhase === 'qualifying' && (mp.isHost || mp.isSolo) && engine?.haveAllDriversFinishedQuali()) {
+        if (
+          currentPhase === 'qualifying' &&
+          (mp.isHost || mp.isSolo) &&
+          engine?.haveAllDriversFinishedQuali()
+        ) {
           void finishQualifyingNow();
         }
       },
@@ -482,6 +775,20 @@ async function bootstrap(): Promise<void> {
           totalTimeMs,
           bestLapMs,
         });
+
+        if (
+          !mp.isSolo &&
+          mp.isHost &&
+          engine &&
+          engine.haveAllActiveRacersFinished(mp.getActivePlayers().map((p) => p.id))
+        ) {
+          void mp.publishAuthoritativePhase({
+            phase: 'results',
+            sessionFormat: currentFormat,
+            gridOrder: lockedGridOrder,
+            raceSessionId: currentRaceSessionId,
+          });
+        }
 
         const liveResults = engine?.getLiveResults() ?? results;
         const myRes = liveResults.find((r) => r.isLocal);
@@ -544,7 +851,10 @@ async function bootstrap(): Promise<void> {
     ui.hideLoading();
   } catch (err) {
     console.error('[Pocket GP] Failed to initialize 3D assets:', err);
-    ui.setLoadingProgress(100, `Error loading 3D models: ${err instanceof Error ? err.message : String(err)}`);
+    ui.setLoadingProgress(
+      100,
+      `Error loading 3D models: ${err instanceof Error ? err.message : String(err)}`
+    );
   }
 }
 
