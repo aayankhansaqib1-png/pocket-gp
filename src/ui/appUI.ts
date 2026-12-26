@@ -4,7 +4,6 @@ import {
   type ChatMessage,
   type GamePhase,
   type HudSnapshot,
-  type LeaderboardRow,
   type MinimapRacer,
   type PlayerMeta,
   type ProximityAlert,
@@ -15,9 +14,22 @@ import {
   type TimingTowerEntry,
   type TuningConfig,
 } from '../types';
+import type {
+  OnlineLeaderboardResult,
+  OnlineRaceResultRow,
+  OnlineWinnersData,
+} from '../net/leaderboard';
 import { computeDerivedStats, TUNING_PRESETS } from '../game/tuning';
 import { isIOSDevice, isTouchDevice } from '../game/input';
 import type { MinimapTrackData } from '../game/assets';
+
+export type GlobalLeaderboardTab = 'top_times' | 'winners' | 'fastest_laps';
+
+export interface LeaderboardSubmitState {
+  status: 'saving' | 'saved' | 'personal_best' | 'solo' | 'offline';
+  globalRank?: number | null;
+  error?: string;
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -44,7 +56,9 @@ export interface AppUIActions {
   onToggleMute: () => boolean;
   onSendChat: (text: string) => void;
   onTouchInput: (control: 'left' | 'right' | 'gas' | 'brake', pressed: boolean) => void;
-  onLoadLeaderboard: (tab: 'points' | 'fastest_lap') => Promise<{ rows: LeaderboardRow[]; source: 'supabase' | 'local' }>;
+  onLoadTopTimes: () => Promise<OnlineLeaderboardResult<OnlineRaceResultRow[]>>;
+  onLoadWinners: () => Promise<OnlineLeaderboardResult<OnlineWinnersData>>;
+  onLoadFastestLaps: () => Promise<OnlineLeaderboardResult<OnlineRaceResultRow[]>>;
   onRematchGarage: () => void;
   onReturnLobby: () => void;
 }
@@ -57,6 +71,30 @@ export function formatTimeMs(ms: number): string {
   const sec = totalSec % 60;
   const min = Math.floor(totalSec / 60);
   return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+export function formatShortRaceTimeMs(ms: number): string {
+  if (!ms || ms <= 0 || !Number.isFinite(ms)) return '-:--.--';
+  const totalCs = Math.floor(ms / 10);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const sec = totalSec % 60;
+  const min = Math.floor(totalSec / 60);
+  return `${min}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function formatRankBadge(rank: number): string {
+  if (rank === 1) return '🥇 1';
+  if (rank === 2) return '🥈 2';
+  if (rank === 3) return '🥉 3';
+  return String(rank);
+}
+
+function formatShortDate(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
 function ordinal(n: number): string {
@@ -106,12 +144,18 @@ export class AppUI {
   private minimapBaseSize = 0;
   private minimapMap = { scale: 1, offsetX: 0, offsetY: 0, minX: 0, minZ: 0 };
 
-  // Podium & Leaderboard state
+  // Podium & Global Online Leaderboard state
   private roomResults: RaceResult[] = [];
-  private lbTab: 'points' | 'fastest_lap' = 'points';
-  private lbRows: LeaderboardRow[] = [];
-  private lbSource: 'supabase' | 'local' = 'local';
-  private lbLoading = false;
+  private leaderboardSubmitState: LeaderboardSubmitState | null = null;
+  private glbOpen = false;
+  private glbTab: GlobalLeaderboardTab = 'top_times';
+  private glbLoading = false;
+  private glbOnline = true;
+  private glbError: string | null = null;
+  private glbTopTimes: OnlineRaceResultRow[] = [];
+  private glbWinners: OnlineWinnersData = { champions: [], recentWinners: [] };
+  private glbFastestLaps: OnlineRaceResultRow[] = [];
+  private glbRequestSeq = 0;
 
   // Live HUD DOM references (updated at 20 Hz without rebuilding DOM)
   private hudEls: {
@@ -141,6 +185,7 @@ export class AppUI {
   private loadingOverlay: HTMLElement;
   private stageContainer: HTMLElement;
   private iosInstallModal: HTMLElement;
+  private leaderboardModal: HTMLElement;
   private roomToastStack: HTMLElement;
   private chatPreviewStack: HTMLElement;
   private chatDrawer: HTMLElement;
@@ -295,6 +340,64 @@ export class AppUI {
       this.iosInstallModal.style.display = 'none';
     });
     this.root.appendChild(this.iosInstallModal);
+
+    // Persistent Global Online Leaderboard Modal (accessible from Lobby & Post-Race Podium)
+    this.leaderboardModal = document.createElement('div');
+    this.leaderboardModal.className = 'glb-backdrop';
+    this.leaderboardModal.style.display = 'none';
+    this.leaderboardModal.innerHTML = `
+      <div class="glass-strong glb-modal" role="dialog" aria-modal="true" aria-label="Global Online Leaderboard">
+        <div class="livery-stripe"></div>
+        <div class="glb-head">
+          <div class="glb-title-group">
+            <div class="brand-pill glb-pill">ALL-TIME GLOBAL STANDINGS</div>
+            <h2 class="glb-title">Global Online Leaderboard</h2>
+          </div>
+          <div class="glb-head-actions">
+            <button id="btn-glb-refresh" class="btn btn-ghost glb-refresh-btn" title="Refresh Leaderboard" aria-label="Refresh Leaderboard">
+              <span class="glb-refresh-icon" aria-hidden="true">↻</span>
+              <span>Refresh</span>
+            </button>
+            <button id="btn-glb-close" class="icon-btn" style="width:34px;height:34px;" aria-label="Close Leaderboard">✕</button>
+          </div>
+        </div>
+
+        <div class="glb-tabs-bar">
+          <div class="tabs glb-tabs" role="tablist">
+            <button type="button" class="tab-btn active" data-glb-tab="top_times" role="tab">Top Times</button>
+            <button type="button" class="tab-btn" data-glb-tab="winners" role="tab">Winners</button>
+            <button type="button" class="tab-btn" data-glb-tab="fastest_laps" role="tab">Fastest Laps</button>
+          </div>
+          <span id="glb-status-label" class="glb-status-label">Live · Online Races Only</span>
+        </div>
+
+        <div id="glb-body" class="glb-body"></div>
+      </div>
+    `;
+    this.leaderboardModal.addEventListener('click', (e) => {
+      if (e.target === this.leaderboardModal) this.closeLeaderboardModal();
+    });
+    this.leaderboardModal.querySelector('#btn-glb-close')?.addEventListener('click', () => {
+      this.closeLeaderboardModal();
+    });
+    this.leaderboardModal.querySelector('#btn-glb-refresh')?.addEventListener('click', () => {
+      void this.refreshLeaderboard();
+    });
+    this.leaderboardModal.querySelectorAll('[data-glb-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextTab = (btn as HTMLElement).dataset.glbTab as GlobalLeaderboardTab | undefined;
+        if (!nextTab || nextTab === this.glbTab) return;
+        this.glbTab = nextTab;
+        this.syncLeaderboardTabButtons();
+        void this.refreshLeaderboard();
+      });
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.glbOpen) {
+        this.closeLeaderboardModal();
+      }
+    });
+    this.root.appendChild(this.leaderboardModal);
 
     // Loading overlay
     this.loadingOverlay = document.createElement('div');
@@ -500,6 +603,7 @@ export class AppUI {
     qualiResultsSecondsLeft: number;
     connectionStatus: string;
     roomResults: RaceResult[];
+    leaderboardSubmitState: LeaderboardSubmitState | null;
   }>): void {
     const prevPhase = this.phase;
     const prevInRoom = this.inRoom;
@@ -546,7 +650,10 @@ export class AppUI {
 
     this.render();
 
-    if (this.phase === 'podium' && prevPhase !== 'podium') {
+    if (
+      this.glbOpen &&
+      (patch.leaderboardSubmitState?.status === 'saved' || patch.leaderboardSubmitState?.status === 'personal_best')
+    ) {
       void this.refreshLeaderboard();
     }
   }
@@ -870,52 +977,296 @@ export class AppUI {
       .join('');
   }
 
-  public async refreshLeaderboard(): Promise<void> {
-    this.lbLoading = true;
-    this.renderLeaderboardBody();
-    const res = await this.actions.onLoadLeaderboard(this.lbTab);
-    this.lbRows = res.rows;
-    this.lbSource = res.source;
-    this.lbLoading = false;
-    this.renderLeaderboardBody();
+  public openLeaderboardModal(tab?: GlobalLeaderboardTab): void {
+    if (tab) {
+      this.glbTab = tab;
+    }
+    this.glbOpen = true;
+    this.leaderboardModal.style.display = 'flex';
+    this.syncLeaderboardTabButtons();
+    void this.refreshLeaderboard();
   }
 
-  private renderLeaderboardBody(): void {
-    const body = this.stageContainer.querySelector('#lb-body');
-    const src = this.stageContainer.querySelector('#lb-source');
-    if (src) {
-      src.textContent = this.lbSource === 'supabase' ? 'Global Leaderboard' : 'Local Records';
+  public closeLeaderboardModal(): void {
+    this.glbOpen = false;
+    this.leaderboardModal.style.display = 'none';
+  }
+
+  private syncLeaderboardTabButtons(): void {
+    this.leaderboardModal.querySelectorAll('[data-glb-tab]').forEach((btn) => {
+      const t = (btn as HTMLElement).dataset.glbTab;
+      const active = t === this.glbTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+  }
+
+  public async refreshLeaderboard(): Promise<void> {
+    const reqId = ++this.glbRequestSeq;
+    const activeTab = this.glbTab;
+    this.glbLoading = true;
+    this.glbError = null;
+    this.renderLeaderboardModalBody();
+
+    if (activeTab === 'top_times') {
+      const res = await this.actions.onLoadTopTimes();
+      if (reqId !== this.glbRequestSeq) return;
+      this.glbOnline = res.online;
+      this.glbError = res.error ?? null;
+      this.glbTopTimes = res.data;
+    } else if (activeTab === 'winners') {
+      const res = await this.actions.onLoadWinners();
+      if (reqId !== this.glbRequestSeq) return;
+      this.glbOnline = res.online;
+      this.glbError = res.error ?? null;
+      this.glbWinners = res.data;
+    } else {
+      const res = await this.actions.onLoadFastestLaps();
+      if (reqId !== this.glbRequestSeq) return;
+      this.glbOnline = res.online;
+      this.glbError = res.error ?? null;
+      this.glbFastestLaps = res.data;
+    }
+
+    this.glbLoading = false;
+    this.renderLeaderboardModalBody();
+  }
+
+  private isCurrentDriver(driverName: string): boolean {
+    const mine = this.playerName.trim().toLowerCase();
+    return mine.length > 0 && driverName.trim().toLowerCase() === mine;
+  }
+
+  private renderLeaderboardModalBody(): void {
+    const body = this.leaderboardModal.querySelector<HTMLElement>('#glb-body');
+    const statusLabel = this.leaderboardModal.querySelector<HTMLElement>('#glb-status-label');
+    const refreshBtn = this.leaderboardModal.querySelector<HTMLButtonElement>('#btn-glb-refresh');
+
+    if (refreshBtn) {
+      refreshBtn.disabled = this.glbLoading;
+      refreshBtn.classList.toggle('spinning', this.glbLoading);
+    }
+    if (statusLabel) {
+      if (this.glbLoading) {
+        statusLabel.textContent = 'Syncing with Supabase...';
+      } else if (!this.glbOnline) {
+        statusLabel.textContent = 'Offline · Unable to reach server';
+      } else {
+        statusLabel.textContent = 'Live · Online Races Only';
+      }
     }
     if (!body) return;
-    if (this.lbLoading) {
-      body.innerHTML = `<tr><td colspan="4" style="text-align:center;color:#64748b;padding:16px;">Loading leaderboard...</td></tr>`;
+
+    if (this.glbLoading) {
+      body.innerHTML = `
+        <div class="glb-state-box">
+          <div class="glb-spinner" aria-hidden="true"></div>
+          <div class="glb-state-title">Loading global standings...</div>
+        </div>
+      `;
       return;
     }
-    if (this.lbRows.length === 0) {
-      body.innerHTML = `<tr><td colspan="4" style="text-align:center;color:#64748b;padding:16px;">Complete a 3-lap race to set the first record!</td></tr>`;
+
+    if (!this.glbOnline) {
+      body.innerHTML = `
+        <div class="glb-state-box glb-state-offline">
+          <div class="glb-state-icon">📡</div>
+          <div class="glb-state-title">Global Leaderboard Unavailable</div>
+          <p class="glb-state-desc">
+            Could not connect to the online leaderboard right now. Check your connection and tap <strong>Refresh</strong>.
+          </p>
+        </div>
+      `;
       return;
     }
-    body.innerHTML = this.lbRows
-      .slice(0, 12)
-      .map(
-        (r, i) => `
-      <tr>
-        <td class="mono">${i + 1}</td>
-        <td>
-          <span style="display:inline-flex;align-items:center;gap:6px;">
-            <span class="player-dot" style="background:${escapeHtml(r.kart_color)}"></span>
-            ${escapeHtml(r.player_name)}
-          </span>
-        </td>
-        <td class="mono" style="color:${this.lbTab === 'points' ? '#0e5fd8' : '#0f172a'};font-weight:800;">
-          ${r.points} pts
-        </td>
-        <td class="mono" style="color:${this.lbTab === 'fastest_lap' ? '#059669' : '#475569'};">
-          ${formatTimeMs(r.best_lap_ms)}
-        </td>
-      </tr>`
-      )
-      .join('');
+
+    const emptyHtml = `
+      <div class="glb-state-box">
+        <div class="glb-state-icon">🏁</div>
+        <div class="glb-state-title">No online races recorded yet — finish an online race to claim #1!</div>
+        <p class="glb-state-desc">Solo Practice runs stay off the global board. Create or join a room to set an official record.</p>
+      </div>
+    `;
+
+    if (this.glbTab === 'top_times') {
+      if (this.glbTopTimes.length === 0) {
+        body.innerHTML = emptyHtml;
+        return;
+      }
+      body.innerHTML = `
+        <div class="glb-table-wrap">
+          <table class="lb-table glb-table">
+            <thead>
+              <tr>
+                <th style="width:58px;">Rank</th>
+                <th>Driver</th>
+                <th>Race Time</th>
+                <th>Best Lap</th>
+                <th>Top Speed</th>
+                <th style="text-align:right;">Grid</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${this.glbTopTimes
+                .map((r, i) => {
+                  const isMe = this.isCurrentDriver(r.driver_name);
+                  return `
+                  <tr class="${isMe ? 'lb-row-me' : ''}">
+                    <td class="mono glb-rank-cell">${formatRankBadge(i + 1)}</td>
+                    <td>
+                      <span class="glb-driver-cell">
+                        <span class="player-dot" style="background:${escapeHtml(r.livery_color)}"></span>
+                        <span class="glb-driver-name">${escapeHtml(r.driver_name)}</span>
+                        ${isMe ? '<span class="badge badge-blue">YOU</span>' : ''}
+                      </span>
+                    </td>
+                    <td class="mono glb-time-primary">${formatShortRaceTimeMs(r.total_race_time_ms)}</td>
+                    <td class="mono glb-time-muted">${formatShortRaceTimeMs(r.best_lap_ms)}</td>
+                    <td class="mono glb-speed-cell">${r.top_speed_kmh > 0 ? `${Math.round(r.top_speed_kmh)} km/h` : '--'}</td>
+                    <td class="mono glb-grid-cell">${r.total_players}P</td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.glbTab === 'winners') {
+      const { champions, recentWinners } = this.glbWinners;
+      if (champions.length === 0 && recentWinners.length === 0) {
+        body.innerHTML = emptyHtml;
+        return;
+      }
+      body.innerHTML = `
+        <div class="glb-winners-grid">
+          <div class="glb-subpanel">
+            <div class="glb-subpanel-head">
+              <h3>Most Wins · Champions</h3>
+              <span class="badge badge-gold">All-Time</span>
+            </div>
+            <div class="glb-table-wrap">
+              <table class="lb-table glb-table">
+                <thead>
+                  <tr>
+                    <th style="width:54px;">Rank</th>
+                    <th>Driver</th>
+                    <th>Wins</th>
+                    <th style="text-align:right;">Fastest Win</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${champions
+                    .map((c, i) => {
+                      const isMe = this.isCurrentDriver(c.driver_name);
+                      return `
+                      <tr class="${isMe ? 'lb-row-me' : ''}">
+                        <td class="mono glb-rank-cell">${formatRankBadge(i + 1)}</td>
+                        <td>
+                          <span class="glb-driver-cell">
+                            <span class="player-dot" style="background:${escapeHtml(c.livery_color)}"></span>
+                            <span class="glb-driver-name">${escapeHtml(c.driver_name)}</span>
+                            ${isMe ? '<span class="badge badge-blue">YOU</span>' : ''}
+                          </span>
+                        </td>
+                        <td class="mono glb-wins-cell">${c.wins} ${c.wins === 1 ? 'win' : 'wins'}</td>
+                        <td class="mono glb-time-primary" style="text-align:right;">${formatShortRaceTimeMs(c.fastest_win_ms)}</td>
+                      </tr>`;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="glb-subpanel">
+            <div class="glb-subpanel-head">
+              <h3>Recent Online Winners</h3>
+              <span class="badge badge-blue">P1 Finishes</span>
+            </div>
+            <div class="glb-table-wrap">
+              <table class="lb-table glb-table">
+                <thead>
+                  <tr>
+                    <th>Winner</th>
+                    <th>Win Time</th>
+                    <th>Grid</th>
+                    <th style="text-align:right;">Date</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${recentWinners
+                    .map((w) => {
+                      const isMe = this.isCurrentDriver(w.driver_name);
+                      return `
+                      <tr class="${isMe ? 'lb-row-me' : ''}">
+                        <td>
+                          <span class="glb-driver-cell">
+                            <span class="player-dot" style="background:${escapeHtml(w.livery_color)}"></span>
+                            <span class="glb-driver-name">${escapeHtml(w.driver_name)}</span>
+                            ${isMe ? '<span class="badge badge-blue">YOU</span>' : ''}
+                          </span>
+                        </td>
+                        <td class="mono glb-time-primary">${formatShortRaceTimeMs(w.total_race_time_ms)}</td>
+                        <td class="mono glb-grid-cell" style="text-align:left;">${w.total_players}P</td>
+                        <td class="mono glb-date-cell">${escapeHtml(formatShortDate(w.created_at))}</td>
+                      </tr>`;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    // Fastest Laps tab
+    if (this.glbFastestLaps.length === 0) {
+      body.innerHTML = emptyHtml;
+      return;
+    }
+    body.innerHTML = `
+      <div class="glb-table-wrap">
+        <table class="lb-table glb-table">
+          <thead>
+            <tr>
+              <th style="width:58px;">Rank</th>
+              <th>Driver</th>
+              <th>Fastest Lap</th>
+              <th>Race Time</th>
+              <th>Top Speed</th>
+              <th style="text-align:right;">Date</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${this.glbFastestLaps
+              .map((r, i) => {
+                const isMe = this.isCurrentDriver(r.driver_name);
+                return `
+                <tr class="${isMe ? 'lb-row-me' : ''}">
+                  <td class="mono glb-rank-cell">${formatRankBadge(i + 1)}</td>
+                  <td>
+                    <span class="glb-driver-cell">
+                      <span class="player-dot" style="background:${escapeHtml(r.livery_color)}"></span>
+                      <span class="glb-driver-name">${escapeHtml(r.driver_name)}</span>
+                      ${isMe ? '<span class="badge badge-blue">YOU</span>' : ''}
+                    </span>
+                  </td>
+                  <td class="mono glb-lap-primary">${formatShortRaceTimeMs(r.best_lap_ms)}</td>
+                  <td class="mono glb-time-muted">${formatShortRaceTimeMs(r.total_race_time_ms)}</td>
+                  <td class="mono glb-speed-cell">${r.top_speed_kmh > 0 ? `${Math.round(r.top_speed_kmh)} km/h` : '--'}</td>
+                  <td class="mono glb-date-cell">${escapeHtml(formatShortDate(r.created_at))}</td>
+                </tr>`;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
   }
 
   private render(): void {
@@ -1101,6 +1452,10 @@ export class AppUI {
     this.stageContainer.innerHTML = `
       <div class="top-bar" style="justify-content:flex-end;">
         <div style="display:flex;align-items:center;gap:6px;">
+          <button id="btn-lobby-leaderboard" class="btn btn-ghost glass lb-pill-btn" title="Global Online Leaderboard">
+            <span aria-hidden="true">🏆</span>
+            <span>Leaderboard</span>
+          </button>
           <button id="btn-install-app" class="btn btn-ghost glass install-pill-btn" style="display:${this.canShowInstallButton() ? 'inline-flex' : 'none'};" title="Install Pocket GP App">
             ${this.installIconSvg()}
             <span>Install App</span>
@@ -1241,6 +1596,9 @@ export class AppUI {
     this.bindMuteButton();
     this.bindFullscreenButton();
     this.bindChatButton();
+    this.stageContainer.querySelector('#btn-lobby-leaderboard')?.addEventListener('click', () => {
+      this.openLeaderboardModal('top_times');
+    });
     this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
       void this.handleInstallClick();
     });
@@ -1453,6 +1811,9 @@ export class AppUI {
     this.bindMuteButton();
     this.bindFullscreenButton();
     this.bindChatButton();
+    this.stageContainer.querySelector('#btn-lobby-leaderboard')?.addEventListener('click', () => {
+      this.openLeaderboardModal('top_times');
+    });
     this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
       void this.handleInstallClick();
     });
@@ -1672,6 +2033,9 @@ export class AppUI {
     this.bindMuteButton();
     this.bindFullscreenButton();
     this.bindChatButton();
+    this.stageContainer.querySelector('#btn-lobby-leaderboard')?.addEventListener('click', () => {
+      this.openLeaderboardModal('top_times');
+    });
     this.stageContainer.querySelector('#btn-install-app')?.addEventListener('click', () => {
       void this.handleInstallClick();
     });
@@ -1867,6 +2231,26 @@ export class AppUI {
     });
   }
 
+  private podiumSubmitBadgeHtml(): string {
+    const st = this.leaderboardSubmitState;
+    if (!st) return '';
+    if (st.status === 'saving') {
+      return `<span class="badge badge-blue podium-save-badge">Saving to Global Leaderboard...</span>`;
+    }
+    if (st.status === 'personal_best') {
+      const rankTxt = st.globalRank ? ` · Global #${st.globalRank}` : '';
+      return `<span class="badge badge-gold podium-save-badge">★ New Personal Best!${rankTxt}</span>`;
+    }
+    if (st.status === 'saved') {
+      const rankTxt = st.globalRank ? ` · Global #${st.globalRank}` : '';
+      return `<span class="badge badge-green podium-save-badge">✓ Saved to Global Leaderboard${rankTxt}</span>`;
+    }
+    if (st.status === 'solo') {
+      return `<span class="badge badge-muted podium-save-badge">Solo Practice · Not Ranked Globally</span>`;
+    }
+    return `<span class="badge badge-muted podium-save-badge">Offline · Global Leaderboard Unavailable</span>`;
+  }
+
   private renderPodium(): void {
     const myRes = this.roomResults.find((r) => r.isLocal);
     const me = this.players.find((p) => p.id === this.localId);
@@ -1875,24 +2259,35 @@ export class AppUI {
     this.stageContainer.innerHTML = `
       <div class="podium-wrap">
         <div class="glass-strong podium-modal">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+          <div class="livery-stripe"></div>
+          <div class="podium-head">
             <div>
-              <div class="brand-pill">Checkered Flag · 3 Laps Complete</div>
-              <h1 style="font-size:24px;font-weight:900;margin-top:6px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div class="brand-pill">Checkered Flag · 3 Laps Complete</div>
+                ${this.podiumSubmitBadgeHtml()}
+              </div>
+              <h1 class="podium-title">
                 ${myRes ? `Finished ${ordinal(myRes.position)} · +${myRes.points} Championship Pts` : 'Race Finished'}
               </h1>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
+              <button id="btn-podium-global-lb" class="btn btn-secondary podium-lb-btn">
+                <span aria-hidden="true">🏆</span>
+                <span>Global Leaderboard</span>
+              </button>
+              ${this.chatButtonHtml()}
               ${this.muteButtonHtml()}
             </div>
           </div>
 
-          <div class="podium-grid">
-            <div class="panel-section">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <h3 style="font-size:15px;font-weight:800;">Room Podium (${escapeHtml(this.roomCode)})</h3>
-                <span style="font-size:11px;color:#64748b;font-weight:700;">1st 25 · 2nd 18 · 3rd 15 · +5 FL</span>
-              </div>
+          <div class="panel-section podium-results-panel">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+              <h3 style="font-size:15px;font-weight:800;">
+                ${this.isSolo ? 'Solo Session Results' : `Room Podium (${escapeHtml(this.roomCode)})`}
+              </h3>
+              <span style="font-size:11px;color:#64748b;font-weight:700;">1st 25 · 2nd 18 · 3rd 15 · +5 FL</span>
+            </div>
+            <div class="glb-table-wrap">
               <table class="lb-table">
                 <thead>
                   <tr>
@@ -1908,7 +2303,7 @@ export class AppUI {
                     .map(
                       (r) => `
                     <tr class="${r.isLocal ? 'lb-row-me' : ''}">
-                      <td class="mono" style="font-weight:900;">${ordinal(r.position)}</td>
+                      <td class="mono" style="font-weight:900;">${formatRankBadge(r.position)}</td>
                       <td>
                         <span style="display:inline-flex;align-items:center;gap:6px;">
                           <span class="player-dot" style="background:${escapeHtml(r.color)}"></span>
@@ -1916,8 +2311,8 @@ export class AppUI {
                           ${r.gotFastestLap ? '<span class="badge badge-green">FL +5</span>' : ''}
                         </span>
                       </td>
-                      <td class="mono">${r.finished ? formatTimeMs(r.totalTimeMs) : 'Racing'}</td>
-                      <td class="mono">${formatTimeMs(r.bestLapMs)}</td>
+                      <td class="mono">${r.finished ? formatShortRaceTimeMs(r.totalTimeMs) : 'Racing'}</td>
+                      <td class="mono">${formatShortRaceTimeMs(r.bestLapMs)}</td>
                       <td class="mono" style="color:#0e5fd8;font-weight:900;">+${r.points}</td>
                     </tr>`
                     )
@@ -1925,33 +2320,9 @@ export class AppUI {
                 </tbody>
               </table>
             </div>
-
-            <div class="panel-section">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                <div>
-                  <h3 style="font-size:15px;font-weight:800;">All-Time Leaderboard</h3>
-                  <span id="lb-source" style="font-size:11px;color:#64748b;font-weight:600;">Loading...</span>
-                </div>
-                <div class="tabs">
-                  <button id="tab-points" class="tab-btn ${this.lbTab === 'points' ? 'active' : ''}">Top Points</button>
-                  <button id="tab-fastest" class="tab-btn ${this.lbTab === 'fastest_lap' ? 'active' : ''}">Fastest Lap</button>
-                </div>
-              </div>
-              <table class="lb-table">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Driver</th>
-                    <th>Points</th>
-                    <th>Best Lap</th>
-                  </tr>
-                </thead>
-                <tbody id="lb-body"></tbody>
-              </table>
-            </div>
           </div>
 
-          <div style="display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;">
+          <div class="podium-footer">
             <button id="btn-podium-lobby" class="btn btn-secondary">Return to Lobby</button>
             ${
               isHost
@@ -1964,17 +2335,10 @@ export class AppUI {
     `;
 
     this.bindMuteButton();
-    this.renderLeaderboardBody();
+    this.bindChatButton();
 
-    this.stageContainer.querySelector('#tab-points')?.addEventListener('click', () => {
-      this.lbTab = 'points';
-      this.renderPodium();
-      void this.refreshLeaderboard();
-    });
-    this.stageContainer.querySelector('#tab-fastest')?.addEventListener('click', () => {
-      this.lbTab = 'fastest_lap';
-      this.renderPodium();
-      void this.refreshLeaderboard();
+    this.stageContainer.querySelector('#btn-podium-global-lb')?.addEventListener('click', () => {
+      this.openLeaderboardModal('top_times');
     });
     this.stageContainer.querySelector('#btn-podium-lobby')?.addEventListener('click', () => {
       this.actions.onReturnLobby();

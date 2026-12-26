@@ -12,7 +12,15 @@ import { DEFAULT_TUNING } from './game/tuning';
 import { loadAllAssets } from './game/assets';
 import { RaceEngine } from './game/raceEngine';
 import { generateRoomCode, MultiplayerManager, saveActiveSession } from './net/multiplayer';
-import { fetchAllTimeLeaderboard, isSupabaseConfigured, saveRaceResultToLeaderboard } from './net/supabase';
+import { isSupabaseConfigured } from './net/supabase';
+import {
+  DEFAULT_TRACK_NAME,
+  fetchFastestOnlineLaps,
+  fetchOnlineWinners,
+  fetchTopOnlineRaceTimes,
+  resetOnlineRaceSubmissionGuard,
+  submitOnlineRaceResult,
+} from './net/leaderboard';
 import { AppUI } from './ui/appUI';
 
 async function bootstrap(): Promise<void> {
@@ -37,6 +45,7 @@ async function bootstrap(): Promise<void> {
   let qualiTimerHandle: number | null = null;
   let qualiResultsTimerHandle: number | null = null;
   let lockedGridOrder: string[] = [];
+  let currentRaceSessionId = '';
   let engine: RaceEngine | null = null;
 
   const stopAllPhaseTimers = () => {
@@ -189,10 +198,12 @@ async function bootstrap(): Promise<void> {
       mp.applyGridOrder(gridOrder);
     }
     currentPhase = 'countdown';
+    currentRaceSessionId = `${mp.roomCode}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    resetOnlineRaceSubmissionGuard();
     engine?.setTuning(currentTuning);
     engine?.setPhase('countdown', mp.localPlayer.spawnIndex);
     engine?.syncLobbyPlayers(mp.players);
-    ui.setState({ phase: 'countdown', players: mp.players });
+    ui.setState({ phase: 'countdown', players: mp.players, leaderboardSubmitState: null });
     persistSession();
   };
 
@@ -421,7 +432,9 @@ async function bootstrap(): Promise<void> {
         engine?.sound.unlock();
         engine?.input.setTouchControl(control, pressed);
       },
-      onLoadLeaderboard: (tab) => fetchAllTimeLeaderboard(tab, 20),
+      onLoadTopTimes: () => fetchTopOnlineRaceTimes(25),
+      onLoadWinners: () => fetchOnlineWinners(30),
+      onLoadFastestLaps: () => fetchFastestOnlineLaps(25),
       onRematchGarage: async () => {
         const endsAt = Date.now() + GARAGE_DURATION_SEC * 1000;
         await mp.updateLocalMeta({ ready: false });
@@ -460,7 +473,7 @@ async function bootstrap(): Promise<void> {
           void finishQualifyingNow();
         }
       },
-      onLocalFinish: async ({ totalTimeMs, bestLapMs, results }) => {
+      onLocalFinish: async ({ totalTimeMs, bestLapMs, topSpeedKmh, results }) => {
         currentPhase = 'podium';
         await mp.broadcastFinish({
           id: mp.localId,
@@ -470,27 +483,50 @@ async function bootstrap(): Promise<void> {
           bestLapMs,
         });
 
-        const myRes = results.find((r) => r.isLocal);
-        if (myRes) {
-          await saveRaceResultToLeaderboard(
-            {
-              player_name: currentName,
-              kart_color: currentColor,
-              room_code: mp.roomCode,
-              points: myRes.points,
-              finish_position: myRes.position,
-              total_time_ms: Math.round(totalTimeMs),
-              best_lap_ms: Math.round(bestLapMs),
-              got_fastest_lap: myRes.gotFastestLap,
-            },
-            currentTuning
-          );
-        }
+        const liveResults = engine?.getLiveResults() ?? results;
+        const myRes = liveResults.find((r) => r.isLocal);
 
         ui.setState({
           phase: 'podium',
-          roomResults: engine?.getLiveResults() ?? results,
+          roomResults: liveResults,
+          leaderboardSubmitState: mp.isSolo ? { status: 'solo' } : { status: 'saving' },
         });
+
+        if (!mp.isSolo && myRes) {
+          const outcome = await submitOnlineRaceResult(
+            {
+              driver_name: currentName,
+              livery_color: currentColor,
+              room_code: mp.roomCode,
+              track_name: DEFAULT_TRACK_NAME,
+              finish_position: myRes.position,
+              total_players: Math.max(liveResults.length, mp.players.length, 1),
+              total_race_time_ms: Math.round(totalTimeMs),
+              best_lap_ms: Math.round(bestLapMs),
+              top_speed_kmh: Math.round(topSpeedKmh),
+            },
+            {
+              isSolo: mp.isSolo,
+              raceSessionId: currentRaceSessionId,
+            }
+          );
+
+          if (outcome.submitted) {
+            ui.setState({
+              leaderboardSubmitState: {
+                status: outcome.isPersonalBest ? 'personal_best' : 'saved',
+                globalRank: outcome.globalRank ?? null,
+              },
+            });
+          } else if (!outcome.duplicate && !outcome.skippedSolo) {
+            ui.setState({
+              leaderboardSubmitState: {
+                status: 'offline',
+                error: outcome.error,
+              },
+            });
+          }
+        }
       },
     });
 

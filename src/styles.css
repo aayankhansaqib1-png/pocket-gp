@@ -2162,3 +2162,363 @@ input[type='range'].tactile-range::-moz-range-thumb {
     font-size: 11px;
   }
 }
+
+
+/* Global Online Leaderboard Pill Button & Modal (Desktop + Mobile Landscape Safe-Area) */
+.lb-pill-btn {
+  height: 38px;
+  padding: 0 13px;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--ink);
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+.glb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(12px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+
+.glb-modal {
+  position: relative;
+  width: min(760px, 96vw);
+  max-height: calc(100dvh - 24px);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.glb-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.glb-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.glb-title {
+  font-size: 20px;
+  font-weight: 900;
+  font-style: italic;
+  text-transform: uppercase;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  color: var(--ink);
+}
+
+.glb-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.glb-refresh-btn {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.glb-refresh-icon {
+  display: inline-block;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.glb-refresh-btn.spinning .glb-refresh-icon {
+  animation: glbSpin 0.8s linear infinite;
+}
+
+@keyframes glbSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.glb-tabs-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+.glb-tabs {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.glb-status-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-soft);
+}
+
+.glb-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.glb-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.glb-table th,
+.glb-table td {
+  white-space: nowrap;
+}
+
+.glb-rank-cell {
+  font-weight: 900;
+  color: var(--ink);
+}
+
+.glb-driver-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 185px;
+}
+
+.glb-driver-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+}
+
+.glb-time-primary {
+  font-weight: 900;
+  color: var(--gp-blue);
+}
+
+.glb-lap-primary {
+  font-weight: 900;
+  color: var(--success);
+}
+
+.glb-time-muted {
+  color: var(--ink-muted);
+}
+
+.glb-speed-cell {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.glb-grid-cell {
+  text-align: right;
+  color: var(--ink-soft);
+  font-weight: 700;
+}
+
+.glb-date-cell {
+  text-align: right;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+}
+
+.glb-wins-cell {
+  font-weight: 900;
+  color: #b45309;
+}
+
+.glb-winners-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.glb-subpanel {
+  background: rgba(255, 255, 255, 0.64);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.glb-subpanel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.glb-subpanel-head h3 {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.glb-state-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 32px 18px;
+}
+
+.glb-state-icon {
+  font-size: 28px;
+  line-height: 1;
+}
+
+.glb-state-title {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--ink);
+  max-width: 380px;
+}
+
+.glb-state-desc {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  max-width: 380px;
+  line-height: 1.4;
+}
+
+.glb-spinner {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 3px solid rgba(14, 95, 216, 0.16);
+  border-top-color: var(--gp-blue);
+  animation: glbSpin 0.75s linear infinite;
+}
+
+/* Updated Podium Layout */
+.podium-modal {
+  position: relative;
+  width: min(700px, 95vw);
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.podium-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.podium-title {
+  font-size: 22px;
+  font-weight: 900;
+  margin-top: 6px;
+}
+
+.podium-save-badge {
+  font-size: 10.5px;
+  padding: 4px 9px;
+}
+
+.podium-lb-btn {
+  padding: 8px 14px;
+  font-size: 12.5px;
+}
+
+.podium-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 960px), (max-height: 540px) {
+  .lb-pill-btn {
+    height: 34px;
+    padding: 0 11px;
+    font-size: 11.5px;
+  }
+
+  .glb-backdrop {
+    padding: max(10px, env(safe-area-inset-top)) max(28px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(64px, env(safe-area-inset-left));
+  }
+
+  .glb-modal {
+    width: 100%;
+    max-width: 720px;
+    max-height: calc(100dvh - 24px);
+    padding: 12px 14px 12px;
+    gap: 8px;
+    border-radius: 16px;
+  }
+
+  .glb-pill {
+    display: none;
+  }
+
+  .glb-title {
+    font-size: 16px;
+  }
+
+  .glb-tabs-bar {
+    padding-bottom: 6px;
+    gap: 6px;
+  }
+
+  .glb-tabs .tab-btn {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+
+  .glb-table {
+    font-size: 11.5px;
+  }
+
+  .glb-table th,
+  .glb-table td {
+    padding: 5px 5px;
+  }
+
+  .podium-wrap {
+    padding: max(10px, env(safe-area-inset-top)) max(28px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(64px, env(safe-area-inset-left));
+  }
+
+  .podium-modal {
+    padding: 14px 16px;
+    gap: 10px;
+  }
+
+  .podium-title {
+    font-size: 17px;
+    margin-top: 4px;
+  }
+}

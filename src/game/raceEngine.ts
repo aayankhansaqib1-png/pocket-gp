@@ -47,7 +47,7 @@ interface RemoteRacer {
 
 export interface RaceEngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
-  onLocalFinish: (result: { totalTimeMs: number; bestLapMs: number; results: RaceResult[] }) => void;
+  onLocalFinish: (result: { totalTimeMs: number; bestLapMs: number; topSpeedKmh: number; results: RaceResult[] }) => void;
   onLocalQualiLap?: (payload: QualiLapPayload) => void;
   onSendTelemetry: (packet: TelemetryPacket) => void;
   getMirrorBezelRect?: () => DOMRect | null;
@@ -123,6 +123,7 @@ export class RaceEngine {
   private bestLapMs: number | null = null;
   private localFinished = false;
   private localFinishTotalMs = 0;
+  private raceTopSpeedKmh = 0;
   private checkpointFlash: string | null = null;
   private checkpointFlashTimer = 0;
   private lastSpeedNorm = 0;
@@ -470,6 +471,7 @@ export class RaceEngine {
     this.bestLapMs = null;
     this.localFinished = false;
     this.localFinishTotalMs = 0;
+    this.raceTopSpeedKmh = 0;
     this.remoteFinishTimes.clear();
     this.checkpointFlash = null;
     this.checkpointFlashTimer = 0;
@@ -858,6 +860,7 @@ export class RaceEngine {
           this.callbacks.onLocalFinish({
             totalTimeMs: this.localFinishTotalMs,
             bestLapMs: this.bestLapMs ?? this.localFinishTotalMs / TOTAL_LAPS,
+            topSpeedKmh: Math.round(this.raceTopSpeedKmh),
             results,
           });
         } else {
@@ -1103,6 +1106,9 @@ export class RaceEngine {
       controlsLocked
     );
     this.lastSpeedNorm = out.speedNorm;
+    if (this.phase === 'racing' && out.speedKmh > this.raceTopSpeedKmh) {
+      this.raceTopSpeedKmh = out.speedKmh;
+    }
 
     // Apply transform, authentic weight-transfer chassis pitch/roll, kerb vibration, wheels & driver_head!
     this.localRig.root.position.copy(out.position);
